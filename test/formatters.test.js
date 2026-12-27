@@ -102,6 +102,46 @@ describe("formatDownloadEntries — Edge Cases", () => {
       )
     ).toBe("");
   });
+
+  it("does not render null formats as the literal string 'null'", () => {
+    const out = formatDownloadEntries(
+      [mockItem({ name: "Site", url: "https://example.com", format: null, type: "Link" })],
+      mockNote({ tags: ["a", "b"] }),
+      "download_md",
+      "all-links"
+    );
+    expect(out).toContain("|Site|https://example.com|—|Link|");
+    expect(out).not.toContain("|null|");
+  });
+
+  it("escapes pipe and newline characters in markdown table cells", () => {
+    const out = formatDownloadEntries(
+      [mockItem({ name: "A | B\nC" })],
+      mockNote({ name: "Note | Pipe", tags: ["x | y"] }),
+      "download_md",
+      "all-attachments"
+    );
+    expect(out).toContain("Note \\| Pipe");
+    expect(out).toContain("x \\| y");
+    expect(out).toContain("A \\| B C");
+  });
+
+  it("serializes noteTags as an array in JSON and joins tags in CSV", () => {
+    const out = formatDownloadEntries(
+      [mockItem()],
+      mockNote({ tags: ["alpha", "beta"] }),
+      "download_json",
+      "all-attachments"
+    );
+    expect(JSON.parse(out)[0].noteTags).toEqual(["alpha", "beta"]);
+    const csv = formatDownloadEntries(
+      [mockItem()],
+      mockNote({ tags: ["alpha", "beta"] }),
+      "download_csv",
+      "all-attachments"
+    );
+    expect(csv).toContain('"alpha, beta"');
+  });
 });
 
 describe("formatDownloadEntries — Regression (CSV Formula Injection)", () => {

@@ -15,7 +15,8 @@ describe("logAuditEntry — Happy Path", () => {
     expect(app.createNote).not.toHaveBeenCalled();
     expect(app.insertNoteContent).toHaveBeenCalledWith(
       { uuid: "audit-existing" },
-      "- entry\n"
+      "- entry\n",
+      { atEnd: true }
     );
   });
 
@@ -32,8 +33,28 @@ describe("logAuditEntry — Happy Path", () => {
     expect(app.setSetting).toHaveBeenCalledWith(AUDIT_SETTING_KEY, "audit-new");
     expect(app.insertNoteContent).toHaveBeenCalledWith(
       { uuid: "audit-new" },
-      "- first\n"
+      "- first\n",
+      { atEnd: true }
     );
+  });
+
+  it("still appends when the stored UUID lookup throws", async () => {
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const app = {
+      settings: { [AUDIT_SETTING_KEY]: "audit-existing" },
+      findNote: jest.fn().mockRejectedValue(new Error("lookup failed")),
+      createNote: jest.fn(),
+      insertNoteContent: jest.fn().mockResolvedValue(undefined),
+    };
+
+    await logAuditEntry(app, "- retry\n");
+    expect(app.createNote).not.toHaveBeenCalled();
+    expect(app.insertNoteContent).toHaveBeenCalledWith(
+      { uuid: "audit-existing" },
+      "- retry\n",
+      { atEnd: true }
+    );
+    warnSpy.mockRestore();
   });
 });
 

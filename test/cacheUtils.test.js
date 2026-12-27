@@ -1,10 +1,11 @@
 import { jest } from "@jest/globals";
 import {
   clearMediaCache,
+  groupCachedMediaByNote,
   loadMediaCache,
   saveMediaCache,
 } from "../lib/utils/cacheUtils.js";
-import { CACHE_KEYS } from "../lib/constants.js";
+import { CACHE_KEYS, CACHE_STALE_AFTER_MS } from "../lib/constants.js";
 
 function createMemoryStorage() {
   const store = new Map();
@@ -101,5 +102,88 @@ describe("cacheUtils", () => {
     expect(stored.degraded).toBe(true);
     expect(stored.items[0].tagsList).toBeUndefined();
     expect(stored.items[0].noteUrl).toBeUndefined();
+  });
+
+  it("writes a schema version and preserves raw timestamp strings", () => {
+    const saved = saveMediaCache(
+      [
+        {
+          noteUuid: "n1",
+          noteName: "Note",
+          type: "Link",
+          name: "Site",
+          url: "https://example.com",
+          tagsList: ["work"],
+          created: "2026-01-15T10:30:00Z",
+          updated: "2026-01-16T10:30:00Z",
+        },
+      ],
+      new Date().toISOString(),
+      { noteCount: 1 }
+    );
+    expect(saved.schemaVersion).toBe(1);
+    const grouped = groupCachedMediaByNote("", "");
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0].created).toBe("2026-01-15T10:30:00Z");
+  });
+
+  it("ignores stale caches for legacy report/list/download consumers", () => {
+    const staleIso = new Date(Date.now() - CACHE_STALE_AFTER_MS - 1000).toISOString();
+    saveMediaCache(
+      [
+        {
+          noteUuid: "n1",
+          noteName: "Note",
+          type: "Link",
+          name: "Site",
+          url: "https://example.com",
+          tagsList: ["work"],
+        },
+      ],
+      staleIso,
+      { noteCount: 1 }
+    );
+    expect(groupCachedMediaByNote("", "")).toBeNull();
+    expect(groupCachedMediaByNote("", "", { maxAgeMs: 0 })).toHaveLength(1);
+  });
+
+  it("ignores cached payloads with missing or mismatched schemaVersion", () => {
+    storage.setItem(
+      CACHE_KEYS.MEDIA_DATA,
+      JSON.stringify({
+        items: [
+          {
+            noteUuid: "n1",
+            noteName: "Legacy",
+            type: "Image",
+            url: "https://images.amplenote.com/a.png",
+            tagsList: ["work"],
+          },
+        ],
+        refreshedAt: new Date().toISOString(),
+        noteCount: 1,
+      })
+    );
+    expect(groupCachedMediaByNote("", "")).toBeNull();
+
+    clearMediaCache();
+    storage.setItem(
+      CACHE_KEYS.MEDIA_DATA,
+      JSON.stringify({
+        schemaVersion: 999,
+        items: [
+          {
+            noteUuid: "n1",
+            noteName: "Future",
+            type: "Image",
+            url: "https://images.amplenote.com/a.png",
+            tagsList: ["work"],
+          },
+        ],
+        refreshedAt: new Date().toISOString(),
+        noteCount: 1,
+      })
+    );
+    expect(groupCachedMediaByNote("", "")).toBeNull();
   });
 });

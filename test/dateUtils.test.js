@@ -8,6 +8,7 @@ describe("getCurrentDateTime — Happy Path", () => {
     const { YYMMDD, HHMMSS } = getCurrentDateTime();
     expect(YYMMDD).toMatch(/^\d{8}$/);
     expect(HHMMSS).toMatch(/^\d{6}$/);
+    expect(Number(HHMMSS.slice(0, 2))).toBeLessThan(24);
   });
 });
 
@@ -26,7 +27,10 @@ describe("formatDateTime — Edge Cases", () => {
     expect(result.length).toBeGreaterThan(0);
   });
 
-  it("returns 'Invalid Date' for unparseable input", () => {
-    expect(formatDateTime("not-a-date")).toBe("Invalid Date");
+  it("returns an empty string for unparseable input", () => {
+    expect(formatDateTime("not-a-date")).toBe("");
+    expect(formatDateTime(undefined)).toBe("");
+    expect(formatDateTime(null)).toBe("");
+    expect(formatDateTime("")).toBe("");
   });
 });
