@@ -2,9 +2,25 @@
 // anp-14-media-manager/lib/constants.js
 var AMPLENOTE_IMAGES_PREFIX = "https://images.amplenote.com/";
 var ATTACHMENT_HELP_URL = "https://www.amplenote.com/help/attachments#How_can_I_open_the_Manage_Files_view%2C_to_manage_my_attachments%3F";
-var VIDEO_REGEX = /!\[([^\]]+)\]\((https:\/\/images\.amplenote\.com\/.*?\.(mp4|mov|mpg|webm))\)/g;
-var LINK_REGEX = /\[([^\]]+)\]\((?!attachment:\/\/)(?!https:\/\/images\.amplenote\.com\/)(?!https:\/\/www\.amplenote\.com\/notes\/)(.*?)\)/g;
+var getVideoRegex = () => /!\[([^\]]*)\]\((https:\/\/images\.amplenote\.com\/.*?\.(mp4|mov|mpg|webm))\)/gi;
+var getLinkRegex = () => /\[([^\]]+)\]\((?!\s*\))(?!attachment:\/\/)(?!https:\/\/images\.amplenote\.com\/)(?!https:\/\/www\.amplenote\.com\/notes\/)(.+?)\)/g;
 var UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+var SCAN_BATCH_SIZE = 10;
+var CACHE_KEYS = {
+  MEDIA_DATA: "ANP_MediaManager_Cache_v1",
+  THEME: "ANP_MediaManager_Theme_v1",
+  PREFS: "ANP_MediaManager_Prefs_v1"
+};
+var THEMES = [
+  { id: "light", name: "Clean Daylight", icon: "\u2600\uFE0F", type: "light" },
+  { id: "sepia", name: "Sepia Parchment", icon: "\u{1F4DC}", type: "light" },
+  { id: "matcha", name: "Matcha Latte", icon: "\u{1F375}", type: "light" },
+  { id: "nord-light", name: "Nord Frost", icon: "\u{1F9CA}", type: "light" },
+  { id: "midnight", name: "Midnight Slate", icon: "\u{1F30C}", type: "dark" },
+  { id: "nord", name: "Nord Arctic", icon: "\u2744\uFE0F", type: "dark" },
+  { id: "dracula", name: "Dracula Neo", icon: "\u{1F9DB}", type: "dark" },
+  { id: "emerald", name: "Emerald Forest", icon: "\u{1F332}", type: "dark" }
+];
 var HORIZONTAL_LINE = `
 
 ---
@@ -131,10 +147,99 @@ function formatDateTime(dateTimeStr) {
 }
 
 // anp-14-media-manager/lib/utils/mediaExtractors.js
+function stripInlineCodeSpans(text) {
+  if (!text.includes("`")) return text;
+  let result = "";
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < len && text[i + 1] === "`") {
+      result += "\\`";
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < len && text[tickEnd] === "`") tickEnd++;
+      const tickLen = tickEnd - i;
+      let j = tickEnd;
+      let closeStart = -1;
+      let prevWasNewline = false;
+      while (j < len) {
+        if (text[j] === "\n") {
+          if (prevWasNewline) break;
+          prevWasNewline = true;
+          j++;
+          continue;
+        }
+        if (text[j] !== " " && text[j] !== "	" && text[j] !== "\r") {
+          prevWasNewline = false;
+        }
+        if (text[j] === "`") {
+          let runEnd = j;
+          while (runEnd < len && text[runEnd] === "`") runEnd++;
+          if (runEnd - j === tickLen) {
+            closeStart = j;
+            break;
+          }
+          j = runEnd;
+          continue;
+        }
+        j++;
+      }
+      if (closeStart !== -1) {
+        const closeEnd = closeStart + tickLen;
+        result += text.slice(i, closeEnd).replace(/[^\n]/g, " ");
+        i = closeEnd;
+        continue;
+      }
+      result += text.slice(i, tickEnd);
+      i = tickEnd;
+      continue;
+    }
+    result += ch;
+    i++;
+  }
+  return result;
+}
+function stripCodeContent(markdown) {
+  if (!markdown || typeof markdown !== "string") return "";
+  const lines = markdown.split(/\r?\n/);
+  const out = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fenceChar) {
+      const closeMatch = line.match(/^(?:>\s*)* {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      out.push("");
+      continue;
+    }
+    const openMatch = line.match(/^(?:>\s*)* {0,3}(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const marker = openMatch[1];
+      const info = openMatch[2];
+      if (marker[0] === "~" || !info.includes("`")) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        out.push("");
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return stripInlineCodeSpans(out.join("\n"));
+}
 function splitImagesByHost(imagesAPI) {
   const ampleNoteImages = [];
   const nonAmpleNoteImages = [];
-  for (const image of imagesAPI) {
+  for (const image of Array.isArray(imagesAPI) ? imagesAPI : []) {
+    if (typeof image?.src !== "string") continue;
     if (image.src.startsWith(AMPLENOTE_IMAGES_PREFIX)) {
       ampleNoteImages.push(image);
     } else {
@@ -144,20 +249,26 @@ function splitImagesByHost(imagesAPI) {
   return { ampleNoteImages, nonAmpleNoteImages };
 }
 function extractVideos(markdown) {
-  return [...markdown.matchAll(VIDEO_REGEX)].map((match) => ({
+  const cleaned = stripCodeContent(markdown);
+  if (!cleaned) return [];
+  return [...cleaned.matchAll(getVideoRegex())].map((match) => ({
     name: match[1],
     url: match[2],
-    format: match[2].split(".").pop()
+    format: match[2].split(".").pop().toLowerCase()
   }));
 }
 function extractExternalLinks(markdown) {
-  return [...markdown.matchAll(LINK_REGEX)].map((match) => ({
+  const cleaned = stripCodeContent(markdown);
+  if (!cleaned) return [];
+  return [...cleaned.matchAll(getLinkRegex())].map((match) => ({
     name: match[1],
     url: match[2]
   }));
 }
 function extractDownloadLinks(markdown) {
-  return [...markdown.matchAll(LINK_REGEX)].map((match) => ({
+  const cleaned = stripCodeContent(markdown);
+  if (!cleaned) return [];
+  return [...cleaned.matchAll(getLinkRegex())].map((match) => ({
     name: match[1],
     url: match[2],
     format: match[2].split("/").pop() || null,
@@ -174,15 +285,15 @@ function countAttachmentsByExtension(attachmentsAPI) {
     ppt: [],
     pdf: []
   };
-  for (const attachment of attachmentsAPI) {
-    const { name } = attachment;
-    if (name.endsWith(".xlsx")) counts.xlsx.push(attachment);
-    else if (name.endsWith(".xls")) counts.xls.push(attachment);
-    else if (name.endsWith(".docx")) counts.docx.push(attachment);
-    else if (name.endsWith(".doc")) counts.doc.push(attachment);
-    else if (name.endsWith(".pptx")) counts.pptx.push(attachment);
-    else if (name.endsWith(".ppt")) counts.ppt.push(attachment);
-    else if (name.endsWith(".pdf")) counts.pdf.push(attachment);
+  for (const attachment of Array.isArray(attachmentsAPI) ? attachmentsAPI : []) {
+    const lower = String(attachment?.name || "").toLowerCase();
+    if (lower.endsWith(".xlsx")) counts.xlsx.push(attachment);
+    else if (lower.endsWith(".xls")) counts.xls.push(attachment);
+    else if (lower.endsWith(".docx")) counts.docx.push(attachment);
+    else if (lower.endsWith(".doc")) counts.doc.push(attachment);
+    else if (lower.endsWith(".pptx")) counts.pptx.push(attachment);
+    else if (lower.endsWith(".ppt")) counts.ppt.push(attachment);
+    else if (lower.endsWith(".pdf")) counts.pdf.push(attachment);
   }
   return counts;
 }
@@ -194,12 +305,13 @@ function countImagesByExtension(imagesAPI) {
     bmp: [],
     others: []
   };
-  for (const image of imagesAPI) {
-    const { src } = image;
-    if (src.endsWith(".jpg") || src.endsWith(".jpeg")) counts.jpg.push(image);
-    else if (src.endsWith(".png")) counts.png.push(image);
-    else if (src.endsWith(".gif")) counts.gif.push(image);
-    else if (src.endsWith(".bmp")) counts.bmp.push(image);
+  for (const image of Array.isArray(imagesAPI) ? imagesAPI : []) {
+    const cleanSrc = String(image?.src || "").split("?")[0].toLowerCase();
+    if (cleanSrc.endsWith(".jpg") || cleanSrc.endsWith(".jpeg")) {
+      counts.jpg.push(image);
+    } else if (cleanSrc.endsWith(".png")) counts.png.push(image);
+    else if (cleanSrc.endsWith(".gif")) counts.gif.push(image);
+    else if (cleanSrc.endsWith(".bmp")) counts.bmp.push(image);
     else counts.others.push(image);
   }
   return counts;
@@ -211,39 +323,101 @@ function countVideosByFormat(videos) {
     mpg: [],
     webm: []
   };
-  for (const video of videos) {
-    if (Object.prototype.hasOwnProperty.call(counts, video.format)) {
-      counts[video.format].push(video);
+  for (const video of Array.isArray(videos) ? videos : []) {
+    const fmt = String(video?.format || "").toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(counts, fmt)) {
+      counts[fmt].push(video);
     }
   }
   return counts;
 }
 function mapAttachmentItems(attachmentsAPI) {
-  return attachmentsAPI.map((link) => ({
-    name: link.name,
-    url: `attachment://${link.uuid}`,
-    format: link.name.split(".").pop(),
-    type: "Attachment"
-  }));
+  return (Array.isArray(attachmentsAPI) ? attachmentsAPI : []).map((link) => {
+    const name = String(link?.name || "");
+    const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+    return {
+      name,
+      url: `attachment://${link?.uuid || ""}`,
+      format: ext,
+      type: "Attachment"
+    };
+  });
 }
 function mapImageItems(imagesAPI) {
-  return imagesAPI.map((link) => ({
-    name: link.src.split("/").pop(),
-    url: link.src,
-    format: link.src.split(".").pop(),
-    type: "Image"
-  }));
+  return (Array.isArray(imagesAPI) ? imagesAPI : []).map((link) => {
+    const src = String(link?.src || "");
+    const cleanSrc = src.split("?")[0];
+    const name = cleanSrc.split("/").pop() || src;
+    const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+    return {
+      name,
+      url: src,
+      format: ext,
+      type: "Image"
+    };
+  });
 }
 function mapVideoItems(markdown) {
-  return [...markdown.matchAll(VIDEO_REGEX)].map((match) => ({
+  const cleaned = stripCodeContent(markdown);
+  if (!cleaned) return [];
+  return [...cleaned.matchAll(getVideoRegex())].map((match) => ({
     name: match[1],
     url: match[2],
-    format: match[2].split(".").pop(),
+    format: match[2].split(".").pop().toLowerCase(),
     type: "Video"
   }));
 }
 
 // anp-14-media-manager/lib/utils/formatters.js
+function decodeHtmlEntities(str) {
+  return String(str || "").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#(?:39|x27);/gi, "'").replace(/&#(\d+);/g, (_, code) => {
+    const n = Number(code);
+    return Number.isFinite(n) && n >= 0 && n <= 1114111 ? String.fromCodePoint(n) : _;
+  }).replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+    const n = parseInt(hex, 16);
+    return Number.isFinite(n) && n >= 0 && n <= 1114111 ? String.fromCodePoint(n) : _;
+  });
+}
+function safeDecodeURIComponent(str) {
+  const s = String(str || "");
+  if (!/%[0-9a-fA-F]{2}/.test(s)) return s;
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+function cleanDisplayText(value, options = {}) {
+  const { decodeUrl = false, stripInlineMarkdown = true } = options;
+  let text = String(value ?? "");
+  if (decodeUrl) text = safeDecodeURIComponent(text);
+  text = text.replace(/<!--[\s\S]*?-->/g, "");
+  text = text.replace(/<br\s*\/?>/gi, " ");
+  text = text.replace(
+    /<\/?(?:mark|span|b|strong|i|em|u|s|del|strike|code|font|sub|sup|small|big|a)(?:\s[^>]*)?>/gi,
+    ""
+  );
+  text = decodeHtmlEntities(text);
+  if (stripInlineMarkdown) {
+    text = text.replace(/==([^=]+?)==/g, "$1");
+    text = text.replace(/\^([^\^]+?)\^/g, "$1");
+    text = text.replace(/\*\*([^*]+?)\*\*/g, "$1");
+    text = text.replace(/__([^_]+?)__/g, "$1");
+    text = text.replace(/~~([^~]+?)~~/g, "$1");
+    text = text.replace(/~([^~]+?)~/g, "$1");
+    text = text.replace(/`([^`]+?)`/g, "$1");
+    text = text.replace(
+      /(^|[\s(\[{"'])\*([^*\s](?:[^*]*[^*\s])?)\*(?=$|[\s)\]}"'.,!?;:])/g,
+      "$1$2"
+    );
+    text = text.replace(
+      /(^|[\s(\[{"'])_([^_\s](?:[^_]*[^_\s])?)_(?=$|[\s)\]}"'.,!?;:])/g,
+      "$1$2"
+    );
+  }
+  text = text.replace(/\\([\\`*_{}[\]()#+\-.!|&~^=])/g, "$1");
+  return text.replace(/\s+/g, " ").trim();
+}
 function convertBrackets(inputString) {
   return inputString.replace(/]\n\[/g, ",");
 }
@@ -265,10 +439,16 @@ function sanitizeCsvCell(value) {
   return `"${neutralized.replace(/"/g, '""')}"`;
 }
 function formatDownloadEntries(items, note, dwFormat, objectType) {
-  if (items.length === 0) return "";
+  if (!Array.isArray(items) || items.length === 0) return "";
+  const cleanNoteName = cleanDisplayText(note.name, { stripInlineMarkdown: true }) || String(note.name ?? "");
+  const cleanItemName = (link) => {
+    const isFile = link.type === "Image" || link.type === "Video" || link.type === "Attachment";
+    const stripMd = link.type === "Link" || link.type === "Video";
+    return cleanDisplayText(link.name, { decodeUrl: isFile, stripInlineMarkdown: stripMd }) || String(link.name ?? "");
+  };
   if (dwFormat === "download_md") {
     const rows = items.map(
-      (link) => `|${note.name}|${note.uuid}|${note.tags}|${link.name}|${link.url}|${link.format}|${link.type}|${objectType}|`
+      (link) => `|${cleanNoteName}|${note.uuid}|${note.tags}|${cleanItemName(link)}|${link.url}|${link.format}|${link.type}|${objectType}|`
     ).join("\n");
     return `${rows}
 `;
@@ -276,10 +456,10 @@ function formatDownloadEntries(items, note, dwFormat, objectType) {
   if (dwFormat === "download_csv") {
     const rows = items.map(
       (link) => [
-        note.name,
+        cleanNoteName,
         note.uuid,
         note.tags,
-        link.name,
+        cleanItemName(link),
         link.url,
         link.format,
         link.type,
@@ -292,10 +472,10 @@ function formatDownloadEntries(items, note, dwFormat, objectType) {
   if (dwFormat === "download_txt") {
     const rows = items.map(
       (link) => `
-Note Name: ${note.name},
+Note Name: ${cleanNoteName},
 Note UUID: ${note.uuid},
 Note Tags: ${note.tags},
-Link Name: ${link.name},
+Link Name: ${cleanItemName(link)},
 Link URL: ${link.url},
 Link Format: ${link.format},
 Link Type: ${link.type},
@@ -307,10 +487,10 @@ Object Type: ${objectType}
   }
   if (dwFormat === "download_json" || dwFormat === "download_html") {
     const jsonLinks = items.map((link) => ({
-      noteName: note.name,
+      noteName: cleanNoteName,
       noteUUID: note.uuid,
       noteTags: note.tags,
-      linkName: link.name,
+      linkName: cleanItemName(link),
       linkURL: link.url,
       linkFormat: link.format,
       linkType: link.type,
@@ -322,8 +502,153 @@ Object Type: ${objectType}
   return "";
 }
 
+// anp-14-media-manager/lib/utils/cacheUtils.js
+var inMemoryMediaCache = null;
+function loadMediaCache(key = CACHE_KEYS.MEDIA_DATA) {
+  if (inMemoryMediaCache && key === CACHE_KEYS.MEDIA_DATA) {
+    return inMemoryMediaCache;
+  }
+  try {
+    if (typeof globalThis.localStorage !== "undefined") {
+      const raw = globalThis.localStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.items)) {
+        if (key === CACHE_KEYS.MEDIA_DATA) {
+          inMemoryMediaCache = parsed;
+        }
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.warn("[Media Cache] Failed to read localStorage:", err);
+  }
+  return null;
+}
+function saveMediaCache(items, refreshedAt = (/* @__PURE__ */ new Date()).toISOString(), meta = {}, key = CACHE_KEYS.MEDIA_DATA) {
+  const payload = {
+    items: Array.isArray(items) ? items : [],
+    refreshedAt,
+    noteCount: Number.isFinite(meta.noteCount) ? meta.noteCount : 0,
+    failedCount: Number.isFinite(meta.failedCount) ? meta.failedCount : 0
+  };
+  if (key === CACHE_KEYS.MEDIA_DATA) {
+    inMemoryMediaCache = payload;
+  }
+  try {
+    if (typeof globalThis.localStorage !== "undefined") {
+      globalThis.localStorage.setItem(key, JSON.stringify(payload));
+    }
+  } catch (err) {
+    const isQuota = err && (err.name === "QuotaExceededError" || err.code === 22 || err.code === 1014);
+    if (isQuota) {
+      try {
+        const trimmed = payload.items.map((it) => {
+          const slim = { ...it };
+          delete slim.tagsList;
+          delete slim.noteUrl;
+          return slim;
+        });
+        globalThis.localStorage.setItem(
+          key,
+          JSON.stringify({ ...payload, items: trimmed, degraded: true })
+        );
+        payload.degraded = true;
+      } catch (retryErr) {
+        console.warn(
+          "[Media Cache] Cache exceeds localStorage quota; keeping in-memory only:",
+          retryErr
+        );
+        payload.degraded = true;
+      }
+    } else {
+      console.warn("[Media Cache] Failed to write localStorage:", err);
+    }
+  }
+  return payload;
+}
+function clearMediaCache(key = CACHE_KEYS.MEDIA_DATA) {
+  if (key === CACHE_KEYS.MEDIA_DATA) {
+    inMemoryMediaCache = null;
+  }
+  try {
+    if (typeof globalThis.localStorage !== "undefined") {
+      globalThis.localStorage.removeItem(key);
+    }
+  } catch (err) {
+    console.warn("[Media Cache] Failed to clear localStorage:", err);
+  }
+}
+function normalizeTagFilter(value) {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+  const tags = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    for (const part of item.split(",").map((s) => s.trim()).filter(Boolean)) {
+      if (!tags.includes(part)) tags.push(part);
+    }
+  }
+  return tags;
+}
+function tagListMatches(itemTags, targetTag) {
+  return itemTags.some((t) => t === targetTag || t.startsWith(`${targetTag}/`));
+}
+function groupCachedMediaByNote(tagNamesOr, tagNamesAnd) {
+  const cached = loadMediaCache();
+  if (!cached || !Array.isArray(cached.items) || cached.items.length === 0) {
+    return null;
+  }
+  if (cached.degraded) return null;
+  const tagsOr = normalizeTagFilter(tagNamesOr);
+  const tagsAnd = normalizeTagFilter(tagNamesAnd);
+  const byNote = /* @__PURE__ */ new Map();
+  for (const item of cached.items) {
+    const itemTags = Array.isArray(item?.tagsList) ? item.tagsList : [];
+    if (tagsOr.length > 0 && !tagsOr.some((t) => tagListMatches(itemTags, t))) {
+      continue;
+    }
+    if (tagsAnd.length > 0 && !tagsAnd.every((t) => tagListMatches(itemTags, t))) {
+      continue;
+    }
+    const uuid = String(item?.noteUuid || "");
+    if (!uuid) continue;
+    let bucket = byNote.get(uuid);
+    if (!bucket) {
+      bucket = {
+        uuid,
+        name: String(item.noteName || "Untitled Note"),
+        tags: itemTags,
+        created: String(item.created || ""),
+        updated: String(item.updated || ""),
+        attachments: [],
+        images: [],
+        videos: [],
+        links: []
+      };
+      byNote.set(uuid, bucket);
+    }
+    if (item.type === "Attachment") {
+      bucket.attachments.push({ name: item.name, uuid: item.uuid });
+    } else if (item.type === "Image") {
+      bucket.images.push({ src: item.url });
+    } else if (item.type === "Video") {
+      bucket.videos.push({
+        name: item.name,
+        url: item.url,
+        format: item.format || ""
+      });
+    } else if (item.type === "Link") {
+      bucket.links.push({ name: item.name, url: item.url });
+    }
+  }
+  return [...byNote.values()].sort(
+    (a, b) => a.name.toUpperCase().localeCompare(b.name.toUpperCase())
+  );
+}
+
 // anp-14-media-manager/lib/ui/reportTemplates.js
-var dashOrCount = (count) => count === 0 ? " - " : count;
+var dashOrCount = (count) => count === 0 ? 0 : count;
+var safeNoteTitle = (name) => cleanDisplayText(name, { stripInlineMarkdown: true }) || "Untitled Note";
 function buildBasicReportHeader(tagNamesAnd, tagNamesOr) {
   return `
 # Welcome to your Markdown Media Manager: Report (Basic). <!-- {"collapsed":true} -->
@@ -340,7 +665,7 @@ ${HORIZONTAL_LINE}
 `;
 }
 function buildBasicReportRow(note, counts) {
-  return `| [${note.name || "Untitled Note"}](https://www.amplenote.com/notes/${note.uuid}) | ${note.tags} | ${dashOrCount(counts.attachments)} | ${dashOrCount(counts.images)} | ${dashOrCount(counts.ampleNoteImages)} | ${dashOrCount(counts.nonAmpleNoteImages)} | ${dashOrCount(counts.videos)} | ${dashOrCount(counts.links)} |
+  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${note.tags} | ${dashOrCount(counts.attachments)} | ${dashOrCount(counts.images)} | ${dashOrCount(counts.ampleNoteImages)} | ${dashOrCount(counts.nonAmpleNoteImages)} | ${dashOrCount(counts.videos)} | ${dashOrCount(counts.links)} |
 `;
 }
 function buildBasicReportFooter() {
@@ -362,7 +687,7 @@ ${HORIZONTAL_LINE}
 `;
 }
 function buildAttachmentsReportRow(note, counts) {
-  return `| [${note.name || "Untitled Note"}](https://www.amplenote.com/notes/${note.uuid}) | ${note.tags} | ${dashOrCount(counts.xlsx.length)} | ${dashOrCount(counts.xls.length)} | ${dashOrCount(counts.docx.length)} | ${dashOrCount(counts.doc.length)} | ${dashOrCount(counts.pptx.length)} | ${dashOrCount(counts.ppt.length)} | ${dashOrCount(counts.pdf.length)} |
+  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${note.tags} | ${dashOrCount(counts.xlsx.length)} | ${dashOrCount(counts.xls.length)} | ${dashOrCount(counts.docx.length)} | ${dashOrCount(counts.doc.length)} | ${dashOrCount(counts.pptx.length)} | ${dashOrCount(counts.ppt.length)} | ${dashOrCount(counts.pdf.length)} |
 `;
 }
 function buildAttachmentsReportFooter() {
@@ -465,7 +790,7 @@ ${HORIZONTAL_LINE}
   return "";
 }
 function buildNoteSectionHeader(note) {
-  return `## Note: [${note.name || "Untitled Note"}](https://www.amplenote.com/notes/${note.uuid}) <!-- {"collapsed":true} -->
+  return `## Note: [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) <!-- {"collapsed":true} -->
 
 <mark>Tags:</mark> ${note.tags}
 
@@ -483,44 +808,101 @@ function assertUUID(uuid, label = "noteUUID") {
     throw new Error(`Invalid ${label}: expected a non-empty string.`);
   }
 }
-async function fetchFilteredNotes(app, tagNamesOr, tagNamesAnd) {
-  const tagsArray = tagNamesOr ? tagNamesOr.split(",").map((tag) => tag.trim()).filter(Boolean) : [];
-  let filteredNotes = [];
+function yieldToEventLoop() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+function normalizeTagValues(value) {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+  const tags = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    for (const tag of item.split(",").map((part) => part.trim()).filter(Boolean)) {
+      if (!tags.includes(tag)) tags.push(tag);
+    }
+  }
+  return tags;
+}
+function setPluginStatus(app, message) {
+  if (typeof app?.context?.setStatus === "function") {
+    app.context.setStatus(message);
+  }
+}
+function getPluginUuid(app) {
+  return app?.context?.pluginUUID;
+}
+async function findNoteByUuid(app, uuid) {
+  if (!uuid || typeof uuid !== "string") {
+    return null;
+  }
   try {
-    if (tagsArray.length > 0 || tagNamesAnd) {
-      if (tagsArray.length > 0) {
-        for (const tag of tagsArray) {
-          const notesByTag = await app.filterNotes({ tag });
-          filteredNotes.push(...notesByTag);
-        }
-      }
-      if (tagNamesAnd) {
-        const notesByGroup = await app.filterNotes({ tag: tagNamesAnd });
-        filteredNotes.push(...notesByGroup);
+    return await app.findNote({ uuid });
+  } catch (err) {
+    console.error(`Failed to find note ${uuid}:`, err);
+    throw err;
+  }
+}
+async function fetchFilteredNotes(app, tagNamesOr, tagNamesAnd) {
+  const tagsOr = normalizeTagValues(tagNamesOr);
+  const tagsAnd = normalizeTagValues(tagNamesAnd);
+  try {
+    let matched = null;
+    if (tagsOr.length === 0 && tagsAnd.length === 0) {
+      const vaultNotes = await app.filterNotes({ group: "^vault" });
+      matched = /* @__PURE__ */ new Map();
+      for (const note of vaultNotes || []) {
+        if (note?.uuid && !matched.has(note.uuid)) matched.set(note.uuid, note);
       }
     } else {
-      const notesByGroup = await app.filterNotes({ group: "^vault" });
-      filteredNotes.push(...notesByGroup);
+      const collectByTag = async (tag) => {
+        const notes = await app.filterNotes({ tag });
+        const byUuid = /* @__PURE__ */ new Map();
+        for (const note of notes || []) {
+          if (note?.uuid) byUuid.set(note.uuid, note);
+        }
+        return byUuid;
+      };
+      for (const tag of tagsOr) {
+        const notes = await collectByTag(tag);
+        if (matched === null) {
+          matched = notes;
+        } else {
+          for (const [uuid, note] of notes) matched.set(uuid, note);
+        }
+      }
+      if (tagsAnd.length > 0) {
+        let andMatched = null;
+        for (const tag of tagsAnd) {
+          const notes = await collectByTag(tag);
+          if (andMatched === null) {
+            andMatched = notes;
+          } else {
+            andMatched = new Map(
+              [...andMatched].filter(([uuid]) => notes.has(uuid))
+            );
+          }
+        }
+        if (matched === null) {
+          matched = andMatched;
+        } else {
+          matched = new Map(
+            [...matched].filter(([uuid]) => andMatched.has(uuid))
+          );
+        }
+      }
     }
+    const uniqueNotes = matched ? [...matched.values()] : [];
+    uniqueNotes.sort((a, b) => {
+      const nameA = (a.name || "").toUpperCase();
+      const nameB = (b.name || "").toUpperCase();
+      if (nameA < nameB) return -1;
+      if (nameA > nameB) return 1;
+      return 0;
+    });
+    return uniqueNotes;
   } catch (err) {
     console.error("Failed to filter notes:", err);
     throw err;
   }
-  const uniqueNotesByUUID = /* @__PURE__ */ new Map();
-  for (const note of filteredNotes) {
-    if (note?.uuid && !uniqueNotesByUUID.has(note.uuid)) {
-      uniqueNotesByUUID.set(note.uuid, note);
-    }
-  }
-  const uniqueNotes = [...uniqueNotesByUUID.values()];
-  uniqueNotes.sort((a, b) => {
-    const nameA = (a.name || "").toUpperCase();
-    const nameB = (b.name || "").toUpperCase();
-    if (nameA < nameB) return -1;
-    if (nameA > nameB) return 1;
-    return 0;
-  });
-  return uniqueNotes;
 }
 async function createReportNote(app, noteName, tagName, content) {
   try {
@@ -577,11 +959,155 @@ async function getAttachmentURLByUUID(app, uuid) {
     throw err;
   }
 }
+async function openFullScreenViewer(app, initialArgs = {}) {
+  if (typeof app?.openEmbed !== "function") {
+    throw new Error("Full-screen embed API (app.openEmbed) is unavailable.");
+  }
+  await app.openEmbed({ view: "fullscreen", ...initialArgs });
+  const pluginUUID = getPluginUuid(app);
+  if (pluginUUID && typeof app.navigate === "function") {
+    try {
+      await app.navigate(
+        `https://www.amplenote.com/notes/plugins/${pluginUUID}`
+      );
+    } catch (err) {
+      console.warn(
+        "[Media Manager] Optional navigate after openEmbed failed:",
+        err
+      );
+    }
+  }
+}
+function getHostname(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
+async function scanNotesMedia(app, options = {}) {
+  const { noteUuid = "", tagNamesOr = "", tagNamesAnd = "" } = options;
+  let notes = [];
+  if (noteUuid) {
+    const single = await findNoteByUuid(app, noteUuid);
+    notes = single ? [single] : [];
+  } else {
+    notes = await fetchFilteredNotes(app, tagNamesOr, tagNamesAnd);
+  }
+  const items = [];
+  const seen = /* @__PURE__ */ new Set();
+  let failedCount = 0;
+  const pushUnique = (item) => {
+    const key = `${item.noteUuid}|${item.type}|${item.url}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push(item);
+  };
+  for (let i = 0; i < notes.length; i++) {
+    const note = notes[i];
+    try {
+      const [markdown, attachmentsAPI, imagesAPI] = await Promise.all([
+        getNoteContentByUUID(app, note.uuid),
+        getNoteAttachmentsByUUID(app, note.uuid),
+        getNoteImagesByUUID(app, note.uuid)
+      ]);
+      const noteName = note.name || "Untitled Note";
+      const noteUrl = `https://www.amplenote.com/notes/${note.uuid}`;
+      const tagsList = Array.isArray(note.tags) ? note.tags.filter(Boolean) : [];
+      const created = note.created ? formatDateTime(note.created) : "";
+      const updated = note.updated ? formatDateTime(note.updated) : "";
+      const base = { noteName, noteUuid: note.uuid, noteUrl, tagsList, created, updated };
+      for (const att of Array.isArray(attachmentsAPI) ? attachmentsAPI : []) {
+        const name = String(att?.name || "Attachment");
+        const uuid = String(att?.uuid || "");
+        const format = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+        pushUnique({
+          ...base,
+          name,
+          url: `attachment://${uuid}`,
+          uuid,
+          format,
+          type: "Attachment",
+          host: "amplenote-attachment",
+          isAmplenote: true
+        });
+      }
+      for (const img of Array.isArray(imagesAPI) ? imagesAPI : []) {
+        const src = String(img?.src || "");
+        if (!src) continue;
+        const cleanSrc = src.split("?")[0];
+        const name = cleanSrc.split("/").pop() || src;
+        const format = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+        const isAmplenote = src.startsWith(AMPLENOTE_IMAGES_PREFIX);
+        pushUnique({
+          ...base,
+          name,
+          url: src,
+          uuid: "",
+          format,
+          type: "Image",
+          host: isAmplenote ? "images.amplenote.com" : getHostname(src),
+          isAmplenote
+        });
+      }
+      const videos = extractVideos(markdown);
+      for (const vid of videos) {
+        pushUnique({
+          ...base,
+          name: vid.name || vid.url.split("/").pop() || "Video",
+          url: vid.url,
+          uuid: "",
+          format: String(vid.format || "").toLowerCase(),
+          type: "Video",
+          host: getHostname(vid.url) || "images.amplenote.com",
+          isAmplenote: vid.url.startsWith(AMPLENOTE_IMAGES_PREFIX)
+        });
+      }
+      const links = extractExternalLinks(markdown);
+      for (const lnk of links) {
+        const url = String(lnk?.url || "");
+        if (!url) continue;
+        const pathTail = url.split("?")[0].split("#")[0].split("/").pop() || "";
+        const format = pathTail.includes(".") ? pathTail.split(".").pop().toLowerCase() : "url";
+        pushUnique({
+          ...base,
+          name: lnk.name || url,
+          url,
+          uuid: "",
+          format,
+          type: "Link",
+          host: getHostname(url),
+          isAmplenote: false
+        });
+      }
+    } catch (err) {
+      failedCount += 1;
+      console.error("[Media Manager] Error scanning note:", note?.uuid, err);
+    }
+    if ((i + 1) % SCAN_BATCH_SIZE === 0) {
+      await yieldToEventLoop();
+    }
+  }
+  return {
+    items,
+    noteCount: notes.length,
+    failedCount
+  };
+}
 
 // anp-14-media-manager/lib/api/auditApi.js
 async function logAuditEntry(app, auditReport) {
   try {
-    let auditNoteUUID = await app.settings[AUDIT_SETTING_KEY];
+    let auditNoteUUID = await app.settings?.[AUDIT_SETTING_KEY];
+    if (auditNoteUUID && typeof app.findNote === "function") {
+      const existing = await app.findNote({ uuid: auditNoteUUID });
+      if (!existing) {
+        console.warn(
+          `[Media Manager] Stored audit note UUID "${auditNoteUUID}" did not resolve; recreating.`
+        );
+        auditNoteUUID = null;
+      }
+    }
     if (!auditNoteUUID) {
       auditNoteUUID = await app.createNote(AUDIT_NOTE_NAME, REPORT_TAG);
       await app.setSetting(AUDIT_SETTING_KEY, auditNoteUUID);
@@ -593,13 +1119,76 @@ async function logAuditEntry(app, auditReport) {
 }
 
 // anp-14-media-manager/lib/api/downloadHelper.js
-function downloadTextFile(resultText, filename, timestamp) {
+var CORS_PROXY_URL = "https://plugins.amplenote.com/cors-proxy";
+var CORS_PROXY_HOSTS = /* @__PURE__ */ new Set([
+  "images.amplenote.com",
+  "images-dev.amplenote.com",
+  "www.amplenote.com",
+  "public.amplenote.com",
+  "ample-attachments.s3.us-west-2.amazonaws.com",
+  "ample-attachments-dev.s3.us-west-2.amazonaws.com"
+]);
+function buildProxiedFetchUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return "";
+    }
+    if (CORS_PROXY_HOSTS.has(parsed.hostname.toLowerCase())) {
+      const proxyURL = new URL(CORS_PROXY_URL);
+      proxyURL.searchParams.set("apiurl", parsed.href);
+      return proxyURL.toString();
+    }
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+function sanitizeDownloadFilename(name, fallback = "media") {
+  const cleaned = String(name || "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+  return cleaned || fallback;
+}
+async function saveRemoteUrlViaHost(app, targetUrl, filename) {
+  const safeName = sanitizeDownloadFilename(filename, "media");
+  const fetchUrl = buildProxiedFetchUrl(targetUrl);
+  if (!fetchUrl) {
+    return { ok: false, reason: "Invalid or unsupported media URL." };
+  }
+  if (typeof app?.saveFile !== "function") {
+    return {
+      ok: false,
+      reason: "app.saveFile API is unavailable in this Amplenote client.",
+      fallbackUrl: fetchUrl
+    };
+  }
+  const response = await fetch(fetchUrl);
+  if (!response.ok) {
+    return {
+      ok: false,
+      reason: `Download failed with HTTP ${response.status}`
+    };
+  }
+  const blob = await response.blob();
+  await app.saveFile(blob, safeName);
+  return {
+    ok: true,
+    filename: safeName,
+    size: typeof blob.size === "number" ? blob.size : 0,
+    method: "saveFile"
+  };
+}
+async function downloadTextFile(resultText, filename, timestamp, app) {
   const { YYMMDD, HHMMSS } = timestamp;
+  const fullName = `${YYMMDD}_${HHMMSS}_${filename}`;
   const blob = new Blob([resultText], { type: "text/plain;charset=utf-8" });
+  if (typeof app?.saveFile === "function") {
+    await app.saveFile(blob, fullName);
+    return;
+  }
   const objectURL = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = objectURL;
-  link.download = `${YYMMDD}_${HHMMSS}_${filename}`;
+  link.download = fullName;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -615,11 +1204,19 @@ function triggerAttachmentDownload(attachmentURL) {
 }
 
 // anp-14-media-manager/lib/features/report.js
+var hasAnyItems = (counts) => Object.values(counts).some((group) => group.length > 0);
 async function runReport(app) {
-  const result = await app.prompt(
-    REPORT_PROMPT_CONFIG.title,
-    REPORT_PROMPT_CONFIG.options
-  );
+  let result;
+  try {
+    result = await app.prompt(
+      REPORT_PROMPT_CONFIG.title,
+      REPORT_PROMPT_CONFIG.options
+    );
+  } catch (err) {
+    console.error("[Media Manager] Report prompt failed:", err);
+    await app.alert(`Failed to open Report prompt: ${err?.message || err}`);
+    return;
+  }
   if (!result) {
     app.alert(CANCEL_MESSAGE);
     return;
@@ -629,107 +1226,123 @@ async function runReport(app) {
     app.alert(MISSING_SELECTION_MESSAGE);
     return;
   }
-  const notes = await fetchFilteredNotes(app, tagNamesOr, tagNamesAnd);
-  const reportParts = [];
-  if (objectType === "basic") {
-    reportParts.push(buildBasicReportHeader(tagNamesAnd, tagNamesOr));
-    for (const note of notes) {
-      try {
-        const [markdown, attachmentsAPI, imagesAPI] = await Promise.all([
-          getNoteContentByUUID(app, note.uuid),
-          getNoteAttachmentsByUUID(app, note.uuid),
-          getNoteImagesByUUID(app, note.uuid)
-        ]);
-        const { ampleNoteImages, nonAmpleNoteImages } = splitImagesByHost(imagesAPI);
-        const ampleNoteVideos = extractVideos(markdown);
-        const links = extractExternalLinks(markdown);
-        if (attachmentsAPI.length > 0 || imagesAPI.length > 0 || ampleNoteImages.length > 0 || nonAmpleNoteImages.length > 0 || ampleNoteVideos.length > 0 || links.length > 0) {
-          reportParts.push(
-            buildBasicReportRow(note, {
-              attachments: attachmentsAPI.length,
-              images: imagesAPI.length,
-              ampleNoteImages: ampleNoteImages.length,
-              nonAmpleNoteImages: nonAmpleNoteImages.length,
-              videos: ampleNoteVideos.length,
-              links: links.length
-            })
-          );
+  setPluginStatus(app, "Generating Media Manager report\u2026");
+  try {
+    const cachedNotes = groupCachedMediaByNote(tagNamesOr, tagNamesAnd);
+    const notes = cachedNotes || await fetchFilteredNotes(app, tagNamesOr, tagNamesAnd);
+    const reportParts = [];
+    if (objectType === "basic") {
+      reportParts.push(buildBasicReportHeader(tagNamesAnd, tagNamesOr));
+      for (const note of notes) {
+        try {
+          const [markdown, attachmentsAPI, imagesAPI] = cachedNotes ? [null, note.attachments, note.images] : await Promise.all([
+            getNoteContentByUUID(app, note.uuid),
+            getNoteAttachmentsByUUID(app, note.uuid),
+            getNoteImagesByUUID(app, note.uuid)
+          ]);
+          const { ampleNoteImages, nonAmpleNoteImages } = splitImagesByHost(imagesAPI);
+          const ampleNoteVideos = cachedNotes ? note.videos : extractVideos(markdown);
+          const links = cachedNotes ? note.links : extractExternalLinks(markdown);
+          if (attachmentsAPI.length > 0 || imagesAPI.length > 0 || ampleNoteImages.length > 0 || nonAmpleNoteImages.length > 0 || ampleNoteVideos.length > 0 || links.length > 0) {
+            reportParts.push(
+              buildBasicReportRow(note, {
+                attachments: attachmentsAPI.length,
+                images: imagesAPI.length,
+                ampleNoteImages: ampleNoteImages.length,
+                nonAmpleNoteImages: nonAmpleNoteImages.length,
+                videos: ampleNoteVideos.length,
+                links: links.length
+              })
+            );
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
         }
-      } catch (err) {
-        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
       }
+      reportParts.push(buildBasicReportFooter());
     }
-    reportParts.push(buildBasicReportFooter());
-  }
-  if (objectType === "attachments") {
-    reportParts.push(buildAttachmentsReportHeader(tagNamesAnd, tagNamesOr));
-    for (const note of notes) {
-      try {
-        const attachmentsAPI = await getNoteAttachmentsByUUID(app, note.uuid);
-        const counts = countAttachmentsByExtension(attachmentsAPI);
-        if (counts.xlsx.length > 0 || counts.xls.length > 0 || counts.docx.length > 0 || counts.doc.length > 0 || counts.pptx.length > 0 || counts.ppt.length > 0 || counts.pdf.length > 0) {
-          reportParts.push(buildAttachmentsReportRow(note, counts));
+    if (objectType === "attachments") {
+      reportParts.push(buildAttachmentsReportHeader(tagNamesAnd, tagNamesOr));
+      for (const note of notes) {
+        try {
+          const attachmentsAPI = cachedNotes ? note.attachments : await getNoteAttachmentsByUUID(app, note.uuid);
+          const counts = countAttachmentsByExtension(attachmentsAPI);
+          if (hasAnyItems(counts)) {
+            reportParts.push(buildAttachmentsReportRow(note, counts));
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
         }
-      } catch (err) {
-        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
       }
+      reportParts.push(buildAttachmentsReportFooter());
     }
-    reportParts.push(buildAttachmentsReportFooter());
-  }
-  if (objectType === "amplenote-images") {
-    reportParts.push(buildImagesReportHeader(tagNamesAnd, tagNamesOr));
-    for (const note of notes) {
-      try {
-        const imagesAPI = await getNoteImagesByUUID(app, note.uuid);
-        const counts = countImagesByExtension(imagesAPI);
-        if (counts.jpg.length > 0 || counts.png.length > 0 || counts.gif.length > 0 || counts.bmp.length > 0 || counts.others.length > 0) {
-          reportParts.push(buildImagesReportRow(note, counts));
+    if (objectType === "amplenote-images") {
+      reportParts.push(buildImagesReportHeader(tagNamesAnd, tagNamesOr));
+      for (const note of notes) {
+        try {
+          const imagesAPI = cachedNotes ? note.images : await getNoteImagesByUUID(app, note.uuid);
+          const counts = countImagesByExtension(imagesAPI);
+          if (hasAnyItems(counts)) {
+            reportParts.push(buildImagesReportRow(note, counts));
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
         }
-      } catch (err) {
-        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
       }
+      reportParts.push(buildImagesReportFooter());
     }
-    reportParts.push(buildImagesReportFooter());
-  }
-  if (objectType === "amplenote-videos") {
-    reportParts.push(buildVideosReportHeader(tagNamesAnd, tagNamesOr));
-    for (const note of notes) {
-      try {
-        const markdown = await getNoteContentByUUID(app, note.uuid);
-        const ampleNoteVideos = extractVideos(markdown);
-        const counts = countVideosByFormat(ampleNoteVideos);
-        if (counts.mp4.length > 0 || counts.mov.length > 0 || counts.mpg.length > 0 || counts.webm.length > 0) {
-          reportParts.push(buildVideosReportRow(note, counts));
+    if (objectType === "amplenote-videos") {
+      reportParts.push(buildVideosReportHeader(tagNamesAnd, tagNamesOr));
+      for (const note of notes) {
+        try {
+          const ampleNoteVideos = cachedNotes ? note.videos : extractVideos(await getNoteContentByUUID(app, note.uuid));
+          const counts = countVideosByFormat(ampleNoteVideos);
+          if (hasAnyItems(counts)) {
+            reportParts.push(buildVideosReportRow(note, counts));
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
         }
-      } catch (err) {
-        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
       }
+      reportParts.push(buildVideosReportFooter());
     }
-    reportParts.push(buildVideosReportFooter());
-  }
-  const markdownReport = reportParts.join("");
-  const { YYMMDD, HHMMSS } = getCurrentDateTime();
-  const newNoteName = `MD Media Manager: Report ${YYMMDD}_${HHMMSS}`;
-  const noteUUID = await createReportNote(
-    app,
-    newNoteName,
-    REPORT_TAG,
-    markdownReport
-  );
-  const auditReport = `
+    const markdownReport = reportParts.join("");
+    const { YYMMDD, HHMMSS } = getCurrentDateTime();
+    const newNoteName = `MD Media Manager: Report ${YYMMDD}_${HHMMSS}`;
+    const noteUUID = await createReportNote(
+      app,
+      newNoteName,
+      REPORT_TAG,
+      markdownReport
+    );
+    const auditReport = `
 - **Media Manager Option:** Report!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}; **Note:** [${newNoteName}](https://www.amplenote.com/notes/${noteUUID}), **At:** ${YYMMDD}_${HHMMSS}.
 
 `;
-  await logAuditEntry(app, auditReport);
-  await navigateToNote(app, noteUUID);
+    await logAuditEntry(app, auditReport);
+    await navigateToNote(app, noteUUID);
+  } catch (err) {
+    console.error("[Media Manager] Report generation failed:", err);
+    await app.alert(`Failed to generate report: ${err?.message || err}`);
+  } finally {
+    setPluginStatus(app, "");
+  }
 }
 
 // anp-14-media-manager/lib/features/lists.js
+var hasExt = (value, ext) => String(value || "").split("?")[0].toLowerCase().endsWith(ext);
 async function runLists(app) {
-  const result = await app.prompt(
-    LIST_PROMPT_CONFIG.title,
-    LIST_PROMPT_CONFIG.options
-  );
+  let result;
+  try {
+    result = await app.prompt(
+      LIST_PROMPT_CONFIG.title,
+      LIST_PROMPT_CONFIG.options
+    );
+  } catch (err) {
+    console.error("[Media Manager] Lists prompt failed:", err);
+    await app.alert(`Failed to open Lists prompt: ${err?.message || err}`);
+    return;
+  }
   if (!result) {
     app.alert(CANCEL_MESSAGE);
     return;
@@ -740,139 +1353,160 @@ async function runLists(app) {
     app.alert(MISSING_SELECTION_MESSAGE);
     return;
   }
-  const notes = await fetchFilteredNotes(app, tagNamesOr, tagNamesAnd);
-  const reportParts = [
-    buildListHeader(objectType, listFormat, tagNamesAnd, tagNamesOr)
-  ];
-  if (objectType === "all-attachments") {
-    for (const note of notes) {
-      try {
-        const attachmentsAPI = await getNoteAttachmentsByUUID(app, note.uuid);
-        if (attachmentsAPI.length > 0) {
-          reportParts.push(buildNoteSectionHeader(note));
-          ATTACHMENT_FILE_TYPES.forEach(({ type, ext }) => {
-            const filteredAttachments = attachmentsAPI.filter(
-              (attachment) => attachment.name.endsWith(ext)
-            );
-            if (filteredAttachments.length > 0) {
-              const clickableLinks = filteredAttachments.map((link) => `[${link.name}](${link.uuid})`).join("\n");
-              reportParts.push(`### File Type: ${type}
+  setPluginStatus(app, "Generating Media Manager list\u2026");
+  try {
+    const cachedNotes = groupCachedMediaByNote(tagNamesOr, tagNamesAnd);
+    const notes = cachedNotes || await fetchFilteredNotes(app, tagNamesOr, tagNamesAnd);
+    const reportParts = [
+      buildListHeader(objectType, listFormat, tagNamesAnd, tagNamesOr)
+    ];
+    if (objectType === "all-attachments") {
+      for (const note of notes) {
+        try {
+          const attachmentsAPI = cachedNotes ? note.attachments : await getNoteAttachmentsByUUID(app, note.uuid);
+          if (attachmentsAPI.length > 0) {
+            reportParts.push(buildNoteSectionHeader(note));
+            ATTACHMENT_FILE_TYPES.forEach(({ type, ext }) => {
+              const filteredAttachments = attachmentsAPI.filter(
+                (attachment) => hasExt(attachment?.name, ext)
+              );
+              if (filteredAttachments.length > 0) {
+                const clickableLinks = filteredAttachments.map((link) => {
+                  const label = cleanDisplayText(link.name, { decodeUrl: true, stripInlineMarkdown: false }) || link.name;
+                  return `[${label}](${link.uuid})`;
+                }).join("\n");
+                reportParts.push(`### File Type: ${type}
 
 ${clickableLinks}
 `);
-            }
-          });
-          reportParts.push(`
+              }
+            });
+            reportParts.push(`
 ${HORIZONTAL_LINE}
-`);
-        }
-      } catch (err) {
-        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
-      }
-    }
-  }
-  if (objectType === "all-images") {
-    for (const note of notes) {
-      try {
-        const imagesAPI = await getNoteImagesByUUID(app, note.uuid);
-        if (imagesAPI.length > 0) {
-          reportParts.push(buildNoteSectionHeader(note));
-          IMAGE_FILE_TYPES.forEach(({ type, ext }) => {
-            const filteredAttachments = imagesAPI.filter(
-              (attachment) => attachment.src.endsWith(ext)
-            );
-            if (filteredAttachments.length > 0) {
-              const clickableLinks = filteredAttachments.map((link) => `[${link.src.split("/").pop()}](${link.src})`).join("\n");
-              reportParts.push(`### File Type: ${type}
-
-${clickableLinks}
-`);
-            }
-          });
-          const otherAttachments = imagesAPI.filter(
-            (attachment) => !IMAGE_FILE_TYPES.some(({ ext }) => attachment.src.endsWith(ext))
-          );
-          if (otherAttachments.length > 0) {
-            const clickableLinks = otherAttachments.map((link) => `[${link.src.split("/").pop()}](${link.src})`).join("\n");
-            reportParts.push(`### File Type: Other
-
-${clickableLinks}
 `);
           }
-          reportParts.push(`
-${HORIZONTAL_LINE}
-`);
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
         }
-      } catch (err) {
-        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
       }
     }
-  }
-  if (objectType === "all-videos") {
-    for (const note of notes) {
-      try {
-        const markdown = await getNoteContentByUUID(app, note.uuid);
-        const ampleNoteVideos = extractVideos(markdown);
-        if (ampleNoteVideos.length > 0) {
-          reportParts.push(buildNoteSectionHeader(note));
-          VIDEO_FILE_TYPES.forEach(({ type, ext }) => {
-            const filteredAttachments = ampleNoteVideos.filter(
-              (attachment) => attachment.url.endsWith(ext)
+    if (objectType === "all-images") {
+      for (const note of notes) {
+        try {
+          const imagesAPI = cachedNotes ? note.images : await getNoteImagesByUUID(app, note.uuid);
+          if (imagesAPI.length > 0) {
+            reportParts.push(buildNoteSectionHeader(note));
+            IMAGE_FILE_TYPES.forEach(({ type, ext }) => {
+              const filteredAttachments = imagesAPI.filter(
+                (attachment) => hasExt(attachment?.src, ext)
+              );
+              if (filteredAttachments.length > 0) {
+                const clickableLinks = filteredAttachments.map((link) => {
+                  const rawName = link.src.split("?")[0].split("/").pop() || link.src;
+                  const label = cleanDisplayText(rawName, { decodeUrl: true, stripInlineMarkdown: false }) || rawName;
+                  return `[${label}](${link.src})`;
+                }).join("\n");
+                reportParts.push(`### File Type: ${type}
+
+${clickableLinks}
+`);
+              }
+            });
+            const otherAttachments = imagesAPI.filter(
+              (attachment) => !IMAGE_FILE_TYPES.some(({ ext }) => hasExt(attachment?.src, ext))
             );
-            if (filteredAttachments.length > 0) {
-              const clickableLinks = filteredAttachments.map((link) => `[${link.name}](${link.url})`).join("\n");
-              reportParts.push(`### File Type: ${type}
+            if (otherAttachments.length > 0) {
+              const clickableLinks = otherAttachments.map((link) => {
+                const rawName = link.src.split("?")[0].split("/").pop() || link.src;
+                const label = cleanDisplayText(rawName, { decodeUrl: true, stripInlineMarkdown: false }) || rawName;
+                return `[${label}](${link.src})`;
+              }).join("\n");
+              reportParts.push(`### File Type: Other
 
 ${clickableLinks}
 `);
             }
-          });
-          reportParts.push(`
+            reportParts.push(`
 ${HORIZONTAL_LINE}
 `);
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
         }
-      } catch (err) {
-        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
       }
     }
-  }
-  if (objectType === "all-links") {
-    for (const note of notes) {
-      try {
-        const markdown = await getNoteContentByUUID(app, note.uuid);
-        const links = extractExternalLinks(markdown);
-        if (links.length > 0) {
-          reportParts.push(buildNoteSectionHeader(note));
-          const clickableLinks = links.map((link) => `[${link.name}](${link.url})`).join("\n");
-          reportParts.push(
-            `### File Type: Links
+    if (objectType === "all-videos") {
+      for (const note of notes) {
+        try {
+          const ampleNoteVideos = cachedNotes ? note.videos : extractVideos(await getNoteContentByUUID(app, note.uuid));
+          if (ampleNoteVideos.length > 0) {
+            reportParts.push(buildNoteSectionHeader(note));
+            VIDEO_FILE_TYPES.forEach(({ type, ext }) => {
+              const filteredAttachments = ampleNoteVideos.filter(
+                (attachment) => hasExt(attachment?.url, ext)
+              );
+              if (filteredAttachments.length > 0) {
+                const clickableLinks = filteredAttachments.map((link) => `[${link.name}](${link.url})`).join("\n");
+                reportParts.push(`### File Type: ${type}
+
+${clickableLinks}
+`);
+              }
+            });
+            reportParts.push(`
+${HORIZONTAL_LINE}
+`);
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
+        }
+      }
+    }
+    if (objectType === "all-links") {
+      for (const note of notes) {
+        try {
+          const links = cachedNotes ? note.links : extractExternalLinks(await getNoteContentByUUID(app, note.uuid));
+          if (links.length > 0) {
+            reportParts.push(buildNoteSectionHeader(note));
+            const clickableLinks = links.map((link) => {
+              const label = cleanDisplayText(link.name, { stripInlineMarkdown: true }) || link.name;
+              return `[${label}](${link.url})`;
+            }).join("\n");
+            reportParts.push(
+              `### File Type: Links
 
 ${clickableLinks}
 
 ${HORIZONTAL_LINE}
 `
-          );
+            );
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
         }
-      } catch (err) {
-        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
       }
     }
-  }
-  const markdownReport = reportParts.join("");
-  const { YYMMDD, HHMMSS } = getCurrentDateTime();
-  const newNoteName = `MD Media Manager: List ${YYMMDD}_${HHMMSS}`;
-  const noteUUID = await createReportNote(
-    app,
-    newNoteName,
-    REPORT_TAG,
-    markdownReport
-  );
-  const auditReport = `
+    const markdownReport = reportParts.join("");
+    const { YYMMDD, HHMMSS } = getCurrentDateTime();
+    const newNoteName = `MD Media Manager: List ${YYMMDD}_${HHMMSS}`;
+    const noteUUID = await createReportNote(
+      app,
+      newNoteName,
+      REPORT_TAG,
+      markdownReport
+    );
+    const auditReport = `
 - **Media Manager Option:** Lists!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}; **Note:** [${newNoteName}](https://www.amplenote.com/notes/${noteUUID}), **At:** ${YYMMDD}_${HHMMSS}.
 
 `;
-  await logAuditEntry(app, auditReport);
-  await navigateToNote(app, noteUUID);
+    await logAuditEntry(app, auditReport);
+    await navigateToNote(app, noteUUID);
+  } catch (err) {
+    console.error("[Media Manager] List generation failed:", err);
+    await app.alert(`Failed to generate list: ${err?.message || err}`);
+  } finally {
+    setPluginStatus(app, "");
+  }
 }
 
 // anp-14-media-manager/lib/ui/htmlExportTemplate.js
@@ -1174,11 +1808,25 @@ function buildHtmlExport(finalResults) {
 }
 
 // anp-14-media-manager/lib/features/download.js
+var DOWNLOAD_FILENAME_MAP = {
+  download_md: "Media_Manager_MD.md",
+  download_csv: "Media_Manager_CSV.csv",
+  download_txt: "Media_Manager_TXT.txt",
+  download_json: "Media_Manager_JSON.json",
+  download_html: "Media_Manager_HTML.html"
+};
 async function runDownload(app) {
-  const result = await app.prompt(
-    DOWNLOAD_PROMPT_CONFIG.title,
-    DOWNLOAD_PROMPT_CONFIG.options
-  );
+  let result;
+  try {
+    result = await app.prompt(
+      DOWNLOAD_PROMPT_CONFIG.title,
+      DOWNLOAD_PROMPT_CONFIG.options
+    );
+  } catch (err) {
+    console.error("[Media Manager] Download prompt failed:", err);
+    await app.alert(`Failed to open Download prompt: ${err?.message || err}`);
+    return;
+  }
   if (!result) {
     app.alert(CANCEL_MESSAGE);
     return;
@@ -1188,71 +1836,84 @@ async function runDownload(app) {
     app.alert(MISSING_SELECTION_MESSAGE);
     return;
   }
-  const notes = await fetchFilteredNotes(app, tagNamesOr, tagNamesAnd);
-  const header = getDownloadHeader(dwFormat);
-  const outputParts = header ? [header] : [];
-  const needsAttachments = objectType === "all-attachments" || objectType === "everything";
-  const needsImages = objectType === "all-images" || objectType === "everything";
-  const needsVideos = objectType === "all-videos" || objectType === "everything";
-  const needsLinks = objectType === "all-links" || objectType === "everything";
-  const needsMarkdown = needsVideos || needsLinks;
-  for (const note of notes) {
-    try {
-      const noteUUID = note.uuid;
-      const [markdown, attachmentsAPI, imagesAPI] = await Promise.all([
-        needsMarkdown ? getNoteContentByUUID(app, noteUUID) : null,
-        needsAttachments ? getNoteAttachmentsByUUID(app, noteUUID) : null,
-        needsImages ? getNoteImagesByUUID(app, noteUUID) : null
-      ]);
-      let items = [];
-      if (attachmentsAPI) {
-        items = items.concat(mapAttachmentItems(attachmentsAPI));
+  setPluginStatus(app, "Preparing Media Manager export\u2026");
+  try {
+    const cachedNotes = groupCachedMediaByNote(tagNamesOr, tagNamesAnd);
+    const notes = cachedNotes || await fetchFilteredNotes(app, tagNamesOr, tagNamesAnd);
+    const header = getDownloadHeader(dwFormat);
+    const outputParts = header ? [header] : [];
+    const needsAttachments = objectType === "all-attachments" || objectType === "everything";
+    const needsImages = objectType === "all-images" || objectType === "everything";
+    const needsVideos = objectType === "all-videos" || objectType === "everything";
+    const needsLinks = objectType === "all-links" || objectType === "everything";
+    const needsMarkdown = needsVideos || needsLinks;
+    for (const note of notes) {
+      try {
+        const noteUUID = note.uuid;
+        const [markdown, attachmentsAPI, imagesAPI] = cachedNotes ? [
+          null,
+          needsAttachments ? note.attachments : null,
+          needsImages ? note.images : null
+        ] : await Promise.all([
+          needsMarkdown ? getNoteContentByUUID(app, noteUUID) : null,
+          needsAttachments ? getNoteAttachmentsByUUID(app, noteUUID) : null,
+          needsImages ? getNoteImagesByUUID(app, noteUUID) : null
+        ]);
+        let items = [];
+        if (attachmentsAPI) {
+          items = items.concat(mapAttachmentItems(attachmentsAPI));
+        }
+        if (imagesAPI) {
+          items = items.concat(mapImageItems(imagesAPI));
+        }
+        if (needsVideos && (cachedNotes || markdown)) {
+          items = items.concat(
+            cachedNotes ? note.videos.map((v) => ({ ...v, type: "Video" })) : mapVideoItems(markdown)
+          );
+        }
+        if (needsLinks && (cachedNotes || markdown)) {
+          items = items.concat(
+            cachedNotes ? note.links.map((l) => ({
+              ...l,
+              format: l.url.split("/").pop() || null,
+              type: "Link"
+            })) : extractDownloadLinks(markdown)
+          );
+        }
+        const formatted = formatDownloadEntries(
+          items,
+          note,
+          dwFormat,
+          objectType
+        );
+        if (formatted) {
+          outputParts.push(formatted);
+        }
+      } catch (err) {
+        console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
       }
-      if (imagesAPI) {
-        items = items.concat(mapImageItems(imagesAPI));
-      }
-      if (needsVideos && markdown) {
-        items = items.concat(mapVideoItems(markdown));
-      }
-      if (needsLinks && markdown) {
-        items = items.concat(extractDownloadLinks(markdown));
-      }
-      const formatted = formatDownloadEntries(
-        items,
-        note,
-        dwFormat,
-        objectType
-      );
-      if (formatted) {
-        outputParts.push(formatted);
-      }
-    } catch (err) {
-      console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
     }
-  }
-  const outputContent = outputParts.join("");
-  const timestamp = getCurrentDateTime();
-  const { YYMMDD, HHMMSS } = timestamp;
-  if (dwFormat === "download_md" && outputContent.length > 0) {
-    downloadTextFile(outputContent, "Media_Manager_MD.md", timestamp);
-  } else if (dwFormat === "download_csv" && outputContent.length > 0) {
-    downloadTextFile(outputContent, "Media_Manager_CSV.csv", timestamp);
-  } else if (dwFormat === "download_txt" && outputContent.length > 0) {
-    downloadTextFile(outputContent, "Media_Manager_TXT.txt", timestamp);
-  } else if (dwFormat === "download_json" && outputContent.length > 0) {
-    downloadTextFile(outputContent, "Media_Manager_JSON.json", timestamp);
-  } else if (dwFormat === "download_html" && outputContent.length > 0) {
-    downloadTextFile(
-      buildHtmlExport(outputContent),
-      "Media_Manager_HTML.html",
-      timestamp
-    );
-  }
-  const auditReport = `
+    const outputContent = outputParts.join("");
+    const timestamp = getCurrentDateTime();
+    const { YYMMDD, HHMMSS } = timestamp;
+    const filename = DOWNLOAD_FILENAME_MAP[dwFormat];
+    if (filename && outputContent.length > 0) {
+      const fileBody = dwFormat === "download_html" ? buildHtmlExport(outputContent) : outputContent;
+      await downloadTextFile(fileBody, filename, timestamp, app);
+    } else if (outputContent.length === 0) {
+      await app.alert("No matching media items were found to export.");
+    }
+    const auditReport = `
 - **Media Manager Option:** Download!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}; Download Format: ${dwFormat}; **At:** ${YYMMDD}_${HHMMSS}.
 
 `;
-  await logAuditEntry(app, auditReport);
+    await logAuditEntry(app, auditReport);
+  } catch (err) {
+    console.error("[Media Manager] Download export failed:", err);
+    await app.alert(`Failed to export media: ${err?.message || err}`);
+  } finally {
+    setPluginStatus(app, "");
+  }
 }
 
 // anp-14-media-manager/lib/features/linkDownload.js
@@ -1261,8 +1922,26 @@ async function runLinkDownload(app, link) {
   if (href && UUID_REGEX.test(href)) {
     try {
       const attachmentURL = await getAttachmentURLByUUID(app, href);
-      triggerAttachmentDownload(attachmentURL);
-      await app.alert("Your file has been downloaded.");
+      const urlName = (() => {
+        try {
+          return new URL(attachmentURL).pathname.split("/").pop() || "";
+        } catch {
+          return "";
+        }
+      })();
+      const filename = cleanDisplayText(link?.description || link?.text || urlName || href, {
+        decodeUrl: true,
+        stripInlineMarkdown: false
+      }) || href;
+      const saved = await saveRemoteUrlViaHost(app, attachmentURL, filename);
+      if (saved.ok) {
+        await app.alert(`Your file has been downloaded: ${saved.filename}`);
+      } else if (typeof app?.saveFile !== "function") {
+        triggerAttachmentDownload(attachmentURL);
+        await app.alert("Your file has been downloaded.");
+      } else {
+        await app.alert(`Unable to download this attachment: ${saved.reason}`);
+      }
     } catch (err) {
       console.error(`Failed to download attachment ${href}:`, err);
       await app.alert("Unable to download this attachment.");
@@ -1278,16 +1957,2375 @@ async function runLinkDownload(app, link) {
   await logAuditEntry(app, auditReport);
 }
 
+// anp-14-media-manager/lib/ui/mediaViewerBuilder.js
+function escapeJsonForScript(raw) {
+  return String(raw).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+}
+function escapeHtml(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function buildMediaViewerHtml(jsonOrItems, options = {}) {
+  const {
+    view = "standalone",
+    refreshedAt = "",
+    isEmbed = false,
+    title = "Amplenote Media Manager",
+    loadMode = "",
+    noteCount = 0,
+    failedCount = 0,
+    scanError = "",
+    scoped = false,
+    cacheDegraded = false
+  } = options;
+  const rawJson = typeof jsonOrItems === "string" ? jsonOrItems : JSON.stringify(Array.isArray(jsonOrItems) ? jsonOrItems : []);
+  const safeJson = escapeJsonForScript(rawJson);
+  const safeThemes = escapeJsonForScript(JSON.stringify(THEMES));
+  const safeConfig = escapeJsonForScript(
+    JSON.stringify({
+      view,
+      refreshedAt,
+      isEmbed,
+      loadMode,
+      noteCount: Number.isFinite(noteCount) ? noteCount : 0,
+      failedCount: Number.isFinite(failedCount) ? failedCount : 0,
+      scanError: String(scanError || ""),
+      scoped: Boolean(scoped),
+      cacheDegraded: Boolean(cacheDegraded),
+      themeKey: CACHE_KEYS.THEME,
+      prefsKey: CACHE_KEYS.PREFS
+    })
+  );
+  const safeTitle = escapeHtml(title);
+  const scriptClose = "</script>";
+  return `<!DOCTYPE html>
+<html lang="en" data-theme="midnight">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>${safeTitle}</title>
+<style>
+:root, [data-theme="midnight"] {
+  --bg-primary: #0b0f19; --bg-secondary: #131b2e; --bg-card: #182238;
+  --bg-elevated: #1e2a45; --border: #26334f; --text-primary: #f1f5f9;
+  --text-muted: #94a3b8; --accent: #38bdf8; --accent-contrast: #0b0f19;
+  --danger: #f87171; --ok: #10b981;
+  --type-att: #a78bfa; --type-img: #38bdf8; --type-vid: #f472b6; --type-lnk: #fbbf24;
+  --shadow: rgba(0, 0, 0, 0.45);
+}
+[data-theme="light"] {
+  --bg-primary: #f8fafc; --bg-secondary: #ffffff; --bg-card: #ffffff;
+  --bg-elevated: #f1f5f9; --border: #e2e8f0; --text-primary: #0f172a;
+  --text-muted: #64748b; --accent: #2563eb; --accent-contrast: #ffffff;
+  --danger: #dc2626; --ok: #059669;
+  --type-att: #7c3aed; --type-img: #0284c7; --type-vid: #db2777; --type-lnk: #d97706;
+  --shadow: rgba(15, 23, 42, 0.12);
+}
+[data-theme="sepia"] {
+  --bg-primary: #fbf7ee; --bg-secondary: #f4ede0; --bg-card: #fffdf8;
+  --bg-elevated: #eae1d0; --border: #dfd3bd; --text-primary: #3b2f21;
+  --text-muted: #78634c; --accent: #b45309; --accent-contrast: #ffffff;
+  --danger: #b91c1c; --ok: #15803d;
+  --type-att: #6d28d9; --type-img: #0369a1; --type-vid: #be185d; --type-lnk: #b45309;
+  --shadow: rgba(59, 47, 33, 0.14);
+}
+[data-theme="matcha"] {
+  --bg-primary: #f6f8f5; --bg-secondary: #edf2eb; --bg-card: #ffffff;
+  --bg-elevated: #dce6d8; --border: #cdd9c8; --text-primary: #1f2e1d;
+  --text-muted: #5a6d56; --accent: #15803d; --accent-contrast: #ffffff;
+  --danger: #b91c1c; --ok: #15803d;
+  --type-att: #6d28d9; --type-img: #0284c7; --type-vid: #be185d; --type-lnk: #ca8a04;
+  --shadow: rgba(31, 46, 29, 0.12);
+}
+[data-theme="nord-light"] {
+  --bg-primary: #f4f6f9; --bg-secondary: #e9edf2; --bg-card: #ffffff;
+  --bg-elevated: #dce3eb; --border: #cfd8e3; --text-primary: #2e3440;
+  --text-muted: #616e88; --accent: #0284c7; --accent-contrast: #ffffff;
+  --danger: #bf616a; --ok: #2e7d32;
+  --type-att: #5e81ac; --type-img: #0284c7; --type-vid: #b48ead; --type-lnk: #d08770;
+  --shadow: rgba(46, 52, 64, 0.12);
+}
+[data-theme="nord"] {
+  --bg-primary: #242933; --bg-secondary: #2e3440; --bg-card: #3b4252;
+  --bg-elevated: #434c5e; --border: #4c566a; --text-primary: #eceff4;
+  --text-muted: #a8b4c9; --accent: #88c0d0; --accent-contrast: #242933;
+  --danger: #bf616a; --ok: #a3be8c;
+  --type-att: #b48ead; --type-img: #88c0d0; --type-vid: #d08770; --type-lnk: #ebcb8b;
+  --shadow: rgba(0, 0, 0, 0.38);
+}
+[data-theme="dracula"] {
+  --bg-primary: #1e1f29; --bg-secondary: #282a36; --bg-card: #343746;
+  --bg-elevated: #44475a; --border: #4d5168; --text-primary: #f8f8f2;
+  --text-muted: #9aa2c4; --accent: #bd93f9; --accent-contrast: #1e1f29;
+  --danger: #ff5555; --ok: #50fa7b;
+  --type-att: #bd93f9; --type-img: #8be9fd; --type-vid: #ff79c6; --type-lnk: #f1fa8c;
+  --shadow: rgba(0, 0, 0, 0.45);
+}
+[data-theme="emerald"] {
+  --bg-primary: #061e16; --bg-secondary: #0b2e23; --bg-card: #124334;
+  --bg-elevated: #185542; --border: #206953; --text-primary: #ecfdf5;
+  --text-muted: #86efac; --accent: #34d399; --accent-contrast: #061e16;
+  --danger: #f87171; --ok: #34d399;
+  --type-att: #a78bfa; --type-img: #38bdf8; --type-vid: #f472b6; --type-lnk: #fbbf24;
+  --shadow: rgba(0, 0, 0, 0.45);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+:root { --accent-soft: color-mix(in srgb, var(--accent) 18%, transparent); }
+.theme-switching, .theme-switching *, .theme-switching *::before, .theme-switching *::after {
+  transition: none !important;
+  animation: none !important;
+}
+
+html, body {
+  height: 100%; width: 100%; overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg-primary); color: var(--text-primary); font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tag-tree, .pills-wrap, .viewer-scroll, .info-card, .modal-card {
+  scrollbar-width: thin; scrollbar-color: var(--accent) var(--bg-primary);
+}
+.tag-tree, .pills-wrap { contain: layout style; }
+
+.app { display: flex; flex-direction: column; height: 100vh; width: 100%; overflow: hidden; }
+
+.toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 8px 12px; background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border); flex-shrink: 0; z-index: 20;
+}
+.brand { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px; margin-right: 4px; white-space: nowrap; }
+.meta-pill {
+  font-size: 11px; color: var(--text-muted); padding: 2px 8px;
+  border-radius: 999px; background: var(--bg-elevated); white-space: nowrap;
+  font-variant-numeric: tabular-nums; border: 1px solid var(--border);
+}
+.spacer { flex: 1; min-width: 8px; }
+.toolbar-sep { width: 1px; height: 18px; background: var(--border); flex-shrink: 0; margin: 0 2px; opacity: 0.85; }
+
+.btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg-card); color: var(--text-primary);
+  font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.btn:hover { border-color: var(--accent); background: var(--bg-elevated); }
+.btn.active { background: var(--accent); color: var(--accent-contrast); border-color: var(--accent); }
+.btn.active .pill-dot { box-shadow: 0 0 0 1.5px var(--accent-contrast); }
+.btn:disabled { opacity: 0.48; cursor: not-allowed; pointer-events: none; }
+.btn svg { width: 13px; height: 13px; display: block; flex-shrink: 0; }
+.btn-group { display: inline-flex; border-radius: 6px; overflow: hidden; border: 1px solid var(--border); }
+.btn-group .btn { border: none; border-radius: 0; border-right: 1px solid var(--border); }
+.btn-group .btn:last-child { border-right: none; }
+.btn-sm { padding: 3px 7px; font-size: 11px; }
+
+.search-input {
+  padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--bg-primary); color: var(--text-primary); font-size: 12px;
+}
+.search-input:focus { outline: none; border-color: var(--accent); }
+.search-bar {
+  display: none; align-items: center; gap: 6px;
+  padding: 6px 12px; background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border); flex-shrink: 0;
+}
+.search-bar.open { display: flex; }
+.search-bar .search-input { flex: 1; min-width: 0; }
+
+.workspace { display: flex; flex: 1; min-height: 0; overflow: hidden; position: relative; }
+
+.sidebar {
+  width: 240px; min-width: 200px; max-width: 280px;
+  background: var(--bg-secondary); border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; overflow: hidden; flex-shrink: 0;
+}
+.sidebar.hidden { display: none; }
+.sidebar-header {
+  padding: 8px 10px; border-bottom: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+}
+.sidebar-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.sidebar-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.tag-tree { flex: 1; overflow-y: auto; padding: 6px; }
+
+.tree-row {
+  display: flex; align-items: center; gap: 4px;
+  padding: 5px 7px; border-radius: 7px; cursor: pointer;
+  user-select: none; color: var(--text-primary);
+}
+.tree-row:hover { background: var(--bg-elevated); }
+.tree-row.selected { background: var(--accent); color: var(--accent-contrast); font-weight: 600; }
+.tree-row.selected .count { background: rgba(255,255,255,0.22); color: inherit; opacity: 1; }
+.tree-row .caret { width: 14px; text-align: center; font-size: 10px; opacity: 0.75; flex-shrink: 0; }
+.tree-row .label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-row .count { font-size: 10px; opacity: 0.78; padding: 1px 6px; border-radius: 999px; background: rgba(128,128,128,0.18); flex-shrink: 0; }
+
+.main-pane {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden;
+}
+
+.viewer-top {
+  display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(260px, 1fr);
+  gap: 12px; padding: 12px; border-bottom: 1px solid var(--border);
+  background: var(--bg-primary); max-height: 54%; min-height: 220px; overflow: hidden;
+}
+.viewer-stage {
+  background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 12px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 12px; overflow: hidden; position: relative; min-height: 180px;
+}
+.viewer-stage img, .viewer-stage video {
+  max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px;
+  box-shadow: 0 8px 28px var(--shadow);
+}
+.viewer-pdf-frame {
+  width: 100%; height: 100%; min-height: 200px; border: 1px solid var(--border);
+  border-radius: 8px; background: #ffffff;
+}
+.viewer-audio {
+  width: min(100%, 420px);
+}
+.viewer-text-preview {
+  width: 100%; height: 100%; overflow: auto; margin: 0; padding: 12px;
+  border-radius: 8px; background: var(--bg-primary); color: var(--text-primary);
+  border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal;
+  text-align: left;
+}
+.viewer-placeholder {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 10px; text-align: center; max-width: 440px; padding: 16px;
+}
+.viewer-placeholder-icon {
+  width: 56px; height: 56px; border-radius: 14px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--bg-elevated); border: 1px solid var(--border);
+  font-size: 24px;
+}
+.viewer-placeholder-title { font-size: 15px; font-weight: 700; overflow-wrap: break-word; word-break: normal; text-wrap: balance; }
+.viewer-placeholder-sub { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; word-break: normal; line-height: 1.45; text-wrap: balance; }
+.viewer-placeholder-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 4px; }
+
+.info-card {
+  background: var(--bg-secondary); border: 1px solid var(--border); border-radius: 12px;
+  padding: 12px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 9px;
+}
+.info-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  border-bottom: 1px solid var(--border); padding-bottom: 8px;
+}
+.info-card-title { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.info-grid { display: flex; flex-direction: column; gap: 7px; font-size: 12px; }
+.info-field { display: flex; flex-direction: column; gap: 2px; }
+.info-label { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+.info-value { overflow-wrap: break-word; word-break: normal; color: var(--text-primary); }
+.info-url { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--accent); overflow-wrap: anywhere; word-break: normal; line-height: 1.4; }
+.info-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.info-tag { padding: 2px 7px; border-radius: 999px; background: var(--bg-elevated); border: 1px solid var(--border); font-size: 11px; }
+.info-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border); margin-top: auto; }
+
+.type-badge {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em;
+  color: #0b0f19; flex-shrink: 0;
+}
+.type-badge.t-attachment { background: var(--type-att); }
+.type-badge.t-image { background: var(--type-img); }
+.type-badge.t-video { background: var(--type-vid); }
+.type-badge.t-link { background: var(--type-lnk); }
+
+.pills-section {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  padding: 10px 12px; gap: 8px;
+}
+.pills-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+}
+.pills-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
+.pills-wrap {
+  flex: 1; overflow-y: auto; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 8px;
+  padding-bottom: 12px;
+}
+.media-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 7px 5px 9px; border-radius: 999px;
+  background: var(--bg-card); border: 1px solid var(--border);
+  max-width: 100%; cursor: pointer;
+  content-visibility: auto; contain-intrinsic-size: auto 36px; contain: layout style;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.media-pill:hover { border-color: var(--accent); background: var(--bg-elevated); }
+.media-pill.selected {
+  border-color: var(--accent); background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.pill-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.pill-dot.t-attachment { background: var(--type-att); }
+.pill-dot.t-image { background: var(--type-img); }
+.pill-dot.t-video { background: var(--type-vid); }
+.pill-dot.t-link { background: var(--type-lnk); }
+.pill-name {
+  font-size: 12px; font-weight: 500; max-width: 220px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pill-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg-secondary);
+  color: var(--text-primary); cursor: pointer; flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.pill-btn:hover { background: var(--accent); color: var(--accent-contrast); border-color: var(--accent); }
+.pill-btn svg { width: 12px; height: 12px; display: block; }
+
+.empty-state {
+  padding: 36px 20px; margin: 16px auto; max-width: 420px; text-align: center;
+  color: var(--text-muted); display: flex; flex-direction: column; gap: 10px; align-items: center;
+  background: var(--bg-secondary); border: 1px dashed var(--border); border-radius: 14px;
+}
+
+.dropdown { position: relative; display: inline-block; }
+.dropdown-menu {
+  display: none; position: absolute; right: 0; top: calc(100% + 4px);
+  min-width: 190px; background: var(--bg-card); border: 1px solid var(--border);
+  border-radius: 8px; box-shadow: 0 8px 24px var(--shadow); padding: 6px; z-index: 50;
+}
+.dropdown.open .dropdown-menu { display: flex; flex-direction: column; gap: 2px; }
+.dropdown-item {
+  background: none; border: none; color: var(--text-primary); text-align: left;
+  padding: 7px 10px; border-radius: 5px; font-size: 12px; cursor: pointer;
+}
+.dropdown-item:hover { background: var(--bg-elevated); color: var(--accent); }
+
+.modal-backdrop {
+  display: none; position: fixed; inset: 0; z-index: 120;
+  background: rgba(5, 8, 15, 0.72); backdrop-filter: blur(3px);
+  align-items: center; justify-content: center; padding: 16px;
+}
+.modal-backdrop.open { display: flex; }
+.modal-card {
+  width: 100%; max-width: 560px; max-height: 86vh; overflow-y: auto;
+  background: var(--bg-secondary); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 14px;
+  box-shadow: 0 20px 50px var(--shadow); padding: 18px 20px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+.modal-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.modal-section-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 8px; }
+.shortcut-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px 14px; }
+.shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 3px 0; }
+kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px; padding: 2px 6px; border-radius: 4px;
+  background: var(--bg-elevated); border: 1px solid var(--border);
+  color: var(--text-primary); white-space: nowrap;
+}
+.feature-list { display: flex; flex-direction: column; gap: 10px; font-size: 12px; color: var(--text-muted); line-height: 1.55; }
+.feature-list > div { padding-bottom: 9px; border-bottom: 1px solid var(--border); }
+.feature-list > div:last-child { padding-bottom: 0; border-bottom: none; }
+.feature-list strong { color: var(--text-primary); }
+
+.status-modal-card { max-width: 440px; gap: 12px; }
+.status-icon-wrap {
+  width: 28px; height: 28px; border-radius: 8px;
+  display: inline-flex; align-items: center; justify-content: center;
+  flex-shrink: 0; background: var(--accent-soft); color: var(--accent);
+}
+.status-icon-wrap.is-done { background: rgba(52, 211, 153, 0.16); color: var(--ok); }
+.status-icon-wrap.is-error { background: rgba(248, 113, 113, 0.16); color: var(--danger); }
+.status-spinner {
+  width: 15px; height: 15px; border-radius: 50%;
+  border: 2px solid currentColor; border-top-color: transparent;
+  animation: statusSpin 0.85s linear infinite; display: block;
+}
+@keyframes statusSpin { to { transform: rotate(360deg); } }
+.status-message { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text-muted); }
+.status-meta {
+  font-size: 11px; color: var(--text-primary);
+  background: var(--bg-elevated); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 11px;
+  white-space: pre-line; line-height: 1.6;
+}
+.status-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+
+.footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px;
+  padding: 5px 12px; background: var(--bg-secondary); border-top: 1px solid var(--border);
+  font-size: 11px; color: var(--text-muted); flex-shrink: 0;
+}
+.footer-group { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.footer .meta-pill { font-size: 10px; padding: 1px 7px; }
+
+.toast {
+  position: fixed; bottom: 38px; right: 14px; z-index: 200;
+  background: var(--bg-elevated); color: var(--text-primary);
+  border: 1px solid var(--accent); border-radius: 8px; padding: 8px 12px;
+  font-size: 12px; box-shadow: 0 6px 20px var(--shadow); display: none;
+}
+.toast.show { display: block; }
+
+.sidebar-backdrop {
+  display: none; position: absolute; inset: 0; z-index: 25;
+  background: rgba(5, 8, 15, 0.5);
+}
+.sidebar-backdrop.visible { display: block; }
+
+@media (max-width: 820px) {
+  .viewer-top { grid-template-columns: 1fr; max-height: 60%; overflow-y: auto; }
+  .viewer-stage { min-height: 160px; }
+}
+@media (max-width: 760px) {
+  .toolbar-sep { display: none; }
+  .sidebar { position: absolute; top: 0; bottom: 0; left: 0; z-index: 30; box-shadow: 4px 0 20px var(--shadow); }
+}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="toolbar">
+    <span class="brand">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--accent);"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M8 2v4M16 2v4M3 10h18"></path></svg>
+      <span>Media Manager</span>
+    </span>
+    <button class="btn" id="btn-sidebar" title="Toggle Tag Tree">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M9 3v18"></path></svg>
+      <span>Tags</span>
+    </button>
+    <button class="btn" id="btn-search" title="Search media (Shortcut: /)" aria-label="Toggle search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+    </button>
+    <span class="toolbar-sep" aria-hidden="true"></span>
+    <div class="btn-group" role="group" aria-label="Media type filter">
+      <button class="btn active" data-type="all">All</button>
+      <button class="btn" data-type="Attachment"><span class="pill-dot t-attachment" aria-hidden="true"></span><span>Attachments</span></button>
+      <button class="btn" data-type="Image"><span class="pill-dot t-image" aria-hidden="true"></span><span>Images</span></button>
+      <button class="btn" data-type="Video"><span class="pill-dot t-video" aria-hidden="true"></span><span>Videos</span></button>
+      <button class="btn" data-type="Link"><span class="pill-dot t-link" aria-hidden="true"></span><span>Links</span></button>
+    </div>
+    <span class="spacer"></span>
+    <button class="btn" id="btn-refresh" style="display:none;" title="Rescan notes and refresh cache">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"></path><path d="M21 3v5h-5"></path></svg>
+      <span>Refresh</span>
+    </button>
+    <button class="btn" id="btn-clear-cache" style="display:none;" title="Clear cached media index">Clear Cache</button>
+    <button class="btn" id="btn-save-note" style="display:none;" title="Save filtered media list as an Amplenote note">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><path d="M14 2v6h6"></path><path d="M12 18v-6"></path><path d="M9 15h6"></path></svg>
+      <span>Save as Note</span>
+    </button>
+    <div class="dropdown" id="export-dropdown">
+      <button class="btn" id="btn-export" title="Export filtered media">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 21h14"></path></svg>
+        <span>Export</span>
+      </button>
+      <div class="dropdown-menu">
+        <button class="dropdown-item" data-export="html">HTML Viewer (.html)</button>
+        <button class="dropdown-item" data-export="json">JSON (.json)</button>
+        <button class="dropdown-item" data-export="csv">CSV (.csv)</button>
+        <button class="dropdown-item" data-export="md">Markdown (.md)</button>
+        <button class="dropdown-item" data-export="txt">Plain Text (.txt)</button>
+      </div>
+    </div>
+    <button class="btn" id="btn-theme" title="Cycle theme (Shortcut: T)">\u{1F30C} Midnight Slate</button>
+    <button class="btn" id="btn-help" title="About &amp; Shortcuts (Shortcut: ?)" aria-label="About and shortcuts">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></svg>
+    </button>
+  </header>
+
+  <div class="search-bar" id="search-bar">
+    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" style="opacity:0.7;"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+    <input class="search-input" id="search-input" type="search" placeholder="Search file names, note titles, tags, formats, URLs\u2026 (Esc to close)" aria-label="Search media">
+    <button class="btn" id="btn-search-close" title="Clear or close search (Esc)">\u2715</button>
+  </div>
+
+  <div class="workspace">
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-row">
+          <span class="sidebar-title">Tag Tree</span>
+          <div class="btn-group" role="group" aria-label="Tag filter mode">
+            <button class="btn active" id="btn-tag-free" style="padding:2px 6px;font-size:10px;" title="Single select">FREE</button>
+            <button class="btn" id="btn-tag-or" style="padding:2px 6px;font-size:10px;" title="Match any selected tag">OR</button>
+            <button class="btn" id="btn-tag-and" style="padding:2px 6px;font-size:10px;" title="Match all selected tags">AND</button>
+          </div>
+        </div>
+        <div class="sidebar-row">
+          <input class="search-input" id="tag-search" type="search" placeholder="Filter tags..." style="width:100%;">
+          <button class="btn" id="btn-clear-tags" title="Clear selected tags" style="padding:4px 6px;">\u2715</button>
+        </div>
+      </div>
+      <div class="tag-tree" id="tag-tree" role="tree" aria-label="Tag filter tree"></div>
+    </aside>
+
+    <main class="main-pane">
+      <section class="viewer-top" id="viewer-top">
+        <div class="viewer-stage" id="viewer-stage">
+          <div class="viewer-placeholder">
+            <div class="viewer-placeholder-icon">\u{1F4C1}</div>
+            <div class="viewer-placeholder-title">Select a media pill below to preview</div>
+            <div class="viewer-placeholder-sub">Supports Attachments, Images, Videos, and Links</div>
+          </div>
+        </div>
+        <aside class="info-card" id="info-card">
+          <div class="info-card-head">
+            <span class="info-card-title" id="info-title">File Info</span>
+            <span class="type-badge t-image" id="info-type-badge" style="display:none;"></span>
+          </div>
+          <div class="info-grid" id="info-grid">
+            <div style="color:var(--text-muted);font-size:12px;">Pick any media pill to inspect its note, tags, format, URL, and timestamps.</div>
+          </div>
+          <div class="info-actions" id="info-actions" style="display:none;"></div>
+        </aside>
+      </section>
+
+      <section class="pills-section">
+        <div class="pills-header">
+          <span class="pills-title" id="pills-heading">Media Files</span>
+          <span class="meta-pill" id="pills-count">0 items</span>
+        </div>
+        <div class="pills-wrap" id="pills-wrap"></div>
+        <div class="empty-state" id="empty-state" style="display:none;">
+          <div>No media files match the current filters.</div>
+          <button class="btn" id="btn-reset-filters">Reset Filters</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-group">
+      <span id="status-text" role="status" aria-live="polite">Ready</span>
+      <span class="meta-pill" id="count-pill">0 items</span>
+    </div>
+    <div class="footer-group">
+      <span class="meta-pill" id="refresh-pill" style="display:none;"></span>
+      <span>Amplenote Media Manager</span>
+    </div>
+  </footer>
+</div>
+
+<div class="modal-backdrop" id="help-modal" role="dialog" aria-modal="true" aria-label="About and Shortcuts">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span class="modal-title">Media Manager \u2014 Guide &amp; Shortcuts</span>
+      <button class="btn" id="btn-help-close" title="Close (Esc)">\u2715</button>
+    </div>
+    <div>
+      <div class="modal-section-title">Keyboard Shortcuts</div>
+      <div class="shortcut-grid">
+        <div class="shortcut-row"><span>Open / focus search</span><span><kbd>/</kbd> or <kbd>Ctrl+F</kbd></span></div>
+        <div class="shortcut-row"><span>Clear / close search or modal</span><kbd>Esc</kbd></div>
+        <div class="shortcut-row"><span>Cycle 8 themes</span><kbd>T</kbd></div>
+        <div class="shortcut-row"><span>Previous / next media pill</span><span><kbd>\u2190</kbd> <kbd>\u2192</kbd></span></div>
+        <div class="shortcut-row"><span>Open help &amp; info</span><span><kbd>?</kbd> or <kbd>h</kbd></span></div>
+      </div>
+    </div>
+    <div>
+      <div class="modal-section-title">Controls &amp; Features</div>
+      <div class="feature-list">
+        <div><strong>Main Viewer &amp; Info Card:</strong> Click any media pill below to preview it in the main viewer stage (Images render inline, Videos play with controls, Attachments &amp; Links show quick action cards). Every available detail (note name, tags, format, URL, host, dimensions, timestamps) appears in the info card.</div>
+        <div><strong>Media Pills:</strong> Attachments, Images, and Videos show a <strong>Download</strong> button (Amplenote's sandboxed embed blocks opening popups). External <strong>Links</strong> show a <strong>Copy</strong> button to copy the URL. Use <strong>Copy URL</strong> or <strong>Open Note</strong> in the info card.</div>
+        <div><strong>All Legacy Media Types:</strong> Supports <strong>Attachments</strong>, <strong>Images</strong>, <strong>Videos</strong> (mp4/mov/mpg/webm on Amplenote), and external <strong>Links</strong>.</div>
+        <div><strong>Tag Tree Sidebar:</strong> Collapsible hierarchical <code>/</code> nested tags with <strong>FREE</strong>, <strong>OR</strong>, and <strong>AND</strong> modes, live counts, and tag search.</div>
+        <div><strong>Cache &amp; Refresh:</strong> Stores <strong>links and metadata only</strong> in browser <code>localStorage</code> (does not duplicate media files). Click <strong>Refresh</strong> to rescan notes; last-refreshed time appears in the footer. <strong>Clear Cache</strong> clears the stored index.</div>
+        <div><strong>Code-Safe Scanning:</strong> Ignores video and link patterns inside fenced code blocks (<code>&#96;&#96;&#96;</code> / <code>~~~</code>) and inline backtick code spans.</div>
+        <div><strong>Single Audit Setting:</strong> Only <code>Media_Manager_Audit_UUID [Do not Edit!]</code> is stored in Amplenote plugin settings.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="status-modal" role="dialog" aria-modal="true" aria-labelledby="status-modal-title" style="z-index:140;">
+  <div class="modal-card status-modal-card">
+    <div class="modal-head">
+      <span class="modal-title" id="status-modal-title">
+        <span class="status-icon-wrap" id="status-icon-wrap" aria-hidden="true"><span class="status-spinner"></span></span>
+        <span id="status-title-text">Loading Media\u2026</span>
+      </span>
+      <button class="btn" id="btn-status-x" title="Close (Esc)" disabled>\u2715</button>
+    </div>
+    <p class="status-message" id="status-message-text">Scanning your Amplenote notes for attachments, images, videos, and links\u2026</p>
+    <div class="status-meta" id="status-meta" style="display:none;"></div>
+    <div class="status-actions">
+      <button class="btn" id="btn-status-close" disabled>Please wait\u2026</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const rawItems = ${safeJson};
+const THEMES = ${safeThemes};
+const CONFIG = ${safeConfig};
+
+const state = {
+  items: Array.isArray(rawItems) ? rawItems.map(normalizeItem) : [],
+  filtered: [],
+  selectedKey: "",
+  selectedTags: new Set(),
+  tagMode: "FREE",
+  tagSearch: "",
+  search: "",
+  mediaType: "all",
+  sidebarOpen: window.innerWidth > 760,
+  expandedNodes: new Set(),
+  tagTreeRoot: null,
+  untaggedCount: 0,
+  themeIdx: Math.max(0, THEMES.findIndex((t) => t.id === "midnight")),
+};
+
+function hasHostBridge() {
+  return CONFIG.isEmbed && typeof window.callAmplenotePlugin === "function";
+}
+
+function callHost(action, payload) {
+  if (!hasHostBridge()) {
+    return Promise.reject(new Error("Amplenote embed bridge unavailable"));
+  }
+  return window.callAmplenotePlugin(action, payload);
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#(?:39|x27);/gi, "'")
+    .replace(/&#(\\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : _;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const n = parseInt(hex, 16);
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : _;
+    });
+}
+
+function safeDecodeURIComponent(str) {
+  const s = String(str || "");
+  if (!/%[0-9a-fA-F]{2}/.test(s)) return s;
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+function cleanDisplayText(value, decodeUrl, stripInlineMarkdown) {
+  let text = String(value ?? "");
+  if (decodeUrl) text = safeDecodeURIComponent(text);
+  // Strip Amplenote HTML-comment annotations (cycleColor, backgroundCycleColor, collapsed, uuid, cell colwidth, etc.)
+  text = text.replace(/<!--[\\s\\S]*?-->/g, "");
+  // Strip inline HTML formatting tags emitted by Amplenote (e.g. <mark style="...">Link</mark>, <span>, <b>, <i>, <br>)
+  text = text.replace(/<br\\s*\\/?>/gi, " ");
+  text = text.replace(/<\\/?(?:mark|span|b|strong|i|em|u|s|del|strike|code|font|sub|sup|small|big|a)(?:\\s[^>]*)?>/gi, "");
+  text = decodeHtmlEntities(text);
+  if (stripInlineMarkdown) {
+    // Strip Amplenote highlights (==text== and ^text^)
+    text = text.replace(/==([^=]+?)==/g, "$1");
+    text = text.replace(/\\^([^\\^]+?)\\^/g, "$1");
+    // Strip inline bold, strikethrough, code, italic (without breaking snake_case words)
+    text = text.replace(/\\*\\*([^*]+?)\\*\\*/g, "$1");
+    text = text.replace(/__([^_]+?)__/g, "$1");
+    text = text.replace(/~~([^~]+?)~~/g, "$1");
+    text = text.replace(/~([^~]+?)~/g, "$1");
+    text = text.replace(/\`([^\`]+?)\`/g, "$1");
+    text = text.replace(/(^|[\\s(\\[{"'])\\*([^*\\s](?:[^*]*[^*\\s])?)\\*(?=$|[\\s)\\]}"'.,!?;:])/g, "$1$2");
+    text = text.replace(/(^|[\\s(\\[{"'])_([^_\\s](?:[^_]*[^_\\s])?)_(?=$|[\\s)\\]}"'.,!?;:])/g, "$1$2");
+  }
+  // Unescape common markdown backslash-escaped punctuation (e.g. \\[, \\_, \\*, \\^)
+  text = text.replace(/\\\\([\\\\\`*_{}[\\]()#+\\-.!|&~^=])/g, "$1");
+  // Normalize whitespace/newlines inside inline display labels
+  text = text.replace(/\\s+/g, " ").trim();
+  return text;
+}
+
+function normalizeItem(raw, idx) {
+  const tagsList = Array.isArray(raw.tagsList)
+    ? raw.tagsList.filter(Boolean).map((t) => cleanDisplayText(t, false, false))
+    : String(raw.tags || "").split(",").map((t) => cleanDisplayText(t, false, false)).filter(Boolean);
+  const url = String(raw.url || raw.src || raw.href || "");
+  const rawName = String(raw.name || raw.alt || url || "Untitled");
+  const type = String(raw.type || "Link");
+  const isFile = type === "Image" || type === "Video" || type === "Attachment";
+  const name = cleanDisplayText(rawName, isFile, type === "Link" || type === "Video") || rawName;
+  const format = String(raw.format || "").toLowerCase();
+  const rawNoteName = String(raw.noteName || "Untitled Note");
+  const noteName = cleanDisplayText(rawNoteName, false, true) || rawNoteName;
+  const noteUuid = String(raw.noteUuid || raw.noteUUID || "");
+  const host = String(raw.host || "");
+  const item = {
+    key: noteUuid + "|" + type + "|" + url + "|" + idx,
+    name,
+    url,
+    uuid: String(raw.uuid || ""),
+    type,
+    format,
+    host,
+    isAmplenote: Boolean(raw.isAmplenote),
+    noteName,
+    noteUuid,
+    noteUrl: String(raw.noteUrl || (noteUuid ? "https://www.amplenote.com/notes/" + noteUuid : "")),
+    tagsList,
+    created: String(raw.created || ""),
+    updated: String(raw.updated || ""),
+  };
+  Object.defineProperty(item, "_hay", {
+    value: (name + " " + rawName + " " + noteName + " " + tagsList.join(" ") + " " + format + " " + type + " " + url + " " + host).toLowerCase(),
+  });
+  return item;
+}
+
+function sanitizeHref(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol === "https:" || u.protocol === "http:") return u.href;
+  } catch {}
+  return "";
+}
+
+function safeStorageGet(key) {
+  try { return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null; } catch { return null; }
+}
+function safeStorageSet(key, val) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, val);
+  } catch (err) {
+    console.warn("[Media Viewer] Failed to persist preference:", key, err);
+  }
+}
+
+function savePrefs() {
+  safeStorageSet(CONFIG.prefsKey, JSON.stringify({
+    sidebarOpen: state.sidebarOpen,
+    tagMode: state.tagMode,
+  }));
+}
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function debounce(fn, delayMs) {
+  let timer = null;
+  return (...args) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      fn(...args);
+    }, delayMs);
+  };
+}
+
+function applyTheme(idx) {
+  state.themeIdx = ((idx % THEMES.length) + THEMES.length) % THEMES.length;
+  const theme = THEMES[state.themeIdx];
+  const root = document.documentElement;
+  if (applyTheme._raf) cancelAnimationFrame(applyTheme._raf);
+  root.classList.add("theme-switching");
+  root.setAttribute("data-theme", theme.id);
+  document.getElementById("btn-theme").textContent = theme.icon + " " + theme.name;
+  // Flush styles once while transitions are disabled so all CSS variables snap in 1 frame
+  void root.offsetWidth;
+  applyTheme._raf = requestAnimationFrame(() => {
+    root.classList.remove("theme-switching");
+    applyTheme._raf = null;
+  });
+  safeStorageSet(CONFIG.themeKey, theme.id);
+}
+
+function formatRefreshedTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString();
+}
+
+function updateRefreshPill(iso, loadMode) {
+  const pill = document.getElementById("refresh-pill");
+  if (!iso) {
+    pill.style.display = "none";
+    return;
+  }
+  const prefix = loadMode === "cache" ? "Cached: " : "Refreshed: ";
+  pill.textContent = prefix + formatRefreshedTime(iso);
+  pill.style.display = "inline-flex";
+}
+
+function showStatusModal(mode, title, message, metaText) {
+  const modal = document.getElementById("status-modal");
+  const iconWrap = document.getElementById("status-icon-wrap");
+  const titleEl = document.getElementById("status-title-text");
+  const msgEl = document.getElementById("status-message-text");
+  const metaEl = document.getElementById("status-meta");
+  const closeBtn = document.getElementById("btn-status-close");
+  const xBtn = document.getElementById("btn-status-x");
+
+  titleEl.textContent = title;
+  msgEl.textContent = message;
+  iconWrap.className = "status-icon-wrap";
+  iconWrap.replaceChildren();
+
+  if (mode === "busy") {
+    const sp = document.createElement("span");
+    sp.className = "status-spinner";
+    iconWrap.appendChild(sp);
+    closeBtn.disabled = true;
+    xBtn.disabled = true;
+    closeBtn.textContent = "Please wait\u2026";
+  } else if (mode === "done") {
+    iconWrap.classList.add("is-done");
+    iconWrap.textContent = "\u2713";
+    closeBtn.disabled = false;
+    xBtn.disabled = false;
+    closeBtn.textContent = "Got it";
+  } else {
+    iconWrap.classList.add("is-error");
+    iconWrap.textContent = "!";
+    closeBtn.disabled = false;
+    xBtn.disabled = false;
+    closeBtn.textContent = "Close";
+  }
+
+  if (metaText) {
+    metaEl.textContent = metaText;
+    metaEl.style.display = "block";
+  } else {
+    metaEl.style.display = "none";
+  }
+  modal.classList.add("open");
+}
+
+function hideStatusModal() {
+  if (hideStatusModal._timer) {
+    clearInterval(hideStatusModal._timer);
+    hideStatusModal._timer = null;
+  }
+  document.getElementById("status-modal").classList.remove("open");
+}
+
+function svgIcon(pathD) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.1");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  for (const d of pathD) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+const OPEN_ICON_PATHS = ["M15 3h6v6", "M10 14 21 3", "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"];
+const DL_ICON_PATHS = ["M12 3v12", "m7 10 5 5 5-5", "M5 21h14"];
+const COPY_ICON_PATHS = ["M9 9h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2z", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"];
+
+function typeClass(type) {
+  const t = String(type || "").toLowerCase();
+  if (t === "attachment") return "t-attachment";
+  if (t === "image") return "t-image";
+  if (t === "video") return "t-video";
+  return "t-link";
+}
+
+function typeEmoji(type) {
+  const t = String(type || "").toLowerCase();
+  if (t === "attachment") return "\u{1F4CE}";
+  if (t === "image") return "\u{1F5BC}\uFE0F";
+  if (t === "video") return "\u{1F3AC}";
+  return "\u{1F517}";
+}
+
+async function resolveItemUrl(item) {
+  if (item.type === "Attachment" && item.uuid && hasHostBridge()) {
+    try {
+      const res = await callHost("getAttachmentUrl", item.uuid);
+      if (res && res.url) return sanitizeHref(res.url);
+    } catch (err) {
+      showToast("Failed to resolve attachment URL: " + (err && err.message || err));
+      return "";
+    }
+  }
+  return sanitizeHref(item.url);
+}
+
+async function openMediaItem(item) {
+  if (!item) return;
+  if (item.type === "Link") {
+    copyText(item.url, "URL");
+    return;
+  }
+  const resolved = await resolveItemUrl(item);
+  if (!resolved) {
+    showToast(item.type === "Attachment" ? "Open attachments from inside Amplenote embed." : "Cannot open this URL.");
+    return;
+  }
+  window.open(resolved, "_blank", "noopener,noreferrer");
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+async function downloadMediaItem(item) {
+  if (!item) return;
+  if (item.type === "Link") {
+    copyText(item.url, "URL");
+    return;
+  }
+
+  const label = item.name || "file";
+  if (hasHostBridge()) {
+    showToast("Downloading " + label + "\u2026");
+    try {
+      const res = await callHost("downloadMedia", {
+        type: item.type,
+        uuid: item.uuid || "",
+        url: item.url || "",
+        name: label,
+      });
+      if (res && res.ok) {
+        const sizeText = res.size ? " (" + formatBytes(res.size) + ")" : "";
+        showToast("Saved " + (res.filename || label) + sizeText);
+        return;
+      }
+      showToast("Download failed: " + (res && res.reason ? res.reason : "Unknown error"));
+      return;
+    } catch (err) {
+      showToast("Download failed: " + ((err && err.message) || err));
+      return;
+    }
+  }
+
+  const resolved = await resolveItemUrl(item);
+  if (!resolved) {
+    showToast(item.type === "Attachment" ? "Download attachments from inside Amplenote embed." : "Cannot download this URL.");
+    return;
+  }
+  try {
+    if (item.type === "Image" || item.type === "Video") {
+      const resp = await fetch(resolved);
+      if (resp.ok) {
+        const blob = await resp.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = item.name || "media";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+        showToast("Downloaded " + label);
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn("[Media Viewer] Direct fetch download failed; falling back to anchor:", err);
+  }
+  const a = document.createElement("a");
+  a.href = resolved;
+  a.download = item.name || "";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  showToast("Triggered download for " + label);
+}
+
+async function openNote(item) {
+  if (!item || !item.noteUuid) return;
+  if (hasHostBridge()) {
+    try {
+      await callHost("openNote", item.noteUuid);
+      return;
+    } catch (err) {
+      console.warn("[Media Viewer] openNote RPC failed; falling back to noteUrl:", err);
+    }
+  }
+  if (item.noteUrl) {
+    window.open(sanitizeHref(item.noteUrl), "_blank", "noopener,noreferrer");
+  }
+}
+
+function copyText(text, label) {
+  if (!text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast("Copied " + label)).catch(() => showToast("Copy failed"));
+  } else {
+    showToast("Clipboard unavailable");
+  }
+}
+
+function buildTagTree(items) {
+  const activeType = state.mediaType;
+  const matchesType = (item) => activeType === "all" || item.type === activeType;
+  const root = { name: "", fullPath: "", count: 0, children: new Map() };
+  let untagged = 0;
+  for (const item of items) {
+    const inType = matchesType(item);
+    if (inType) root.count += 1;
+    if (!item.tagsList.length) {
+      if (inType) untagged += 1;
+      continue;
+    }
+    const seenPaths = new Set();
+    for (const tag of item.tagsList) {
+      const parts = tag.split("/").filter(Boolean);
+      let node = root;
+      let path = "";
+      for (const part of parts) {
+        path = path ? path + "/" + part : part;
+        if (!node.children.has(part)) {
+          node.children.set(part, { name: part, fullPath: path, count: 0, children: new Map() });
+        }
+        node = node.children.get(part);
+        if (inType && !seenPaths.has(path)) {
+          node.count += 1;
+          seenPaths.add(path);
+        }
+      }
+    }
+  }
+  state.tagTreeRoot = root;
+  state.untaggedCount = untagged;
+}
+
+function renderTagTree() {
+  const container = document.getElementById("tag-tree");
+  container.replaceChildren();
+  const q = state.tagSearch.trim().toLowerCase();
+
+  const makeRow = (label, count, path, depth, hasChildren, isExpanded) => {
+    const row = document.createElement("div");
+    row.className = "tree-row";
+    if (path === "__ALL__" && state.selectedTags.size === 0) row.classList.add("selected");
+    else if (state.selectedTags.has(path)) row.classList.add("selected");
+    row.style.paddingLeft = (7 + depth * 14) + "px";
+
+    const caret = document.createElement("span");
+    caret.className = "caret";
+    caret.textContent = hasChildren ? (isExpanded ? "\u25BE" : "\u25B8") : "";
+    if (hasChildren) {
+      caret.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.expandedNodes.has(path)) state.expandedNodes.delete(path);
+        else state.expandedNodes.add(path);
+        renderTagTree();
+      });
+    }
+
+    const lbl = document.createElement("span");
+    lbl.className = "label";
+    lbl.textContent = label;
+    lbl.title = path === "__ALL__" ? "All notes" : path;
+
+    const cnt = document.createElement("span");
+    cnt.className = "count";
+    cnt.textContent = String(count);
+
+    row.appendChild(caret);
+    row.appendChild(lbl);
+    row.appendChild(cnt);
+    row.addEventListener("click", () => selectTag(path));
+    return row;
+  };
+
+  if (!q) {
+    const totalCount = state.tagTreeRoot ? state.tagTreeRoot.count : state.items.length;
+    container.appendChild(makeRow("All Media", totalCount, "__ALL__", 0, false, false));
+    if (state.untaggedCount > 0) {
+      container.appendChild(makeRow("(Untagged)", state.untaggedCount, "__UNTAGGED__", 0, false, false));
+    }
+  }
+
+  const renderNode = (node, depth) => {
+    const children = [...node.children.values()]
+      .filter((ch) => ch.count > 0)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const child of children) {
+      const matches = !q || child.fullPath.toLowerCase().includes(q);
+      const hasChildren = [...child.children.values()].some((ch) => ch.count > 0);
+      const isExpanded = q ? true : state.expandedNodes.has(child.fullPath);
+      if (matches || (q && hasMatchingDescendant(child, q))) {
+        container.appendChild(makeRow(child.name, child.count, child.fullPath, depth, hasChildren, isExpanded));
+      }
+      if (hasChildren && isExpanded) {
+        renderNode(child, depth + 1);
+      }
+    }
+  };
+
+  const hasMatchingDescendant = (node, query) => {
+    for (const ch of node.children.values()) {
+      if (ch.count <= 0) continue;
+      if (ch.fullPath.toLowerCase().includes(query) || hasMatchingDescendant(ch, query)) return true;
+    }
+    return false;
+  };
+
+  if (state.tagTreeRoot) renderNode(state.tagTreeRoot, 0);
+}
+
+function selectTag(path) {
+  if (path === "__ALL__") {
+    state.selectedTags.clear();
+  } else if (state.tagMode === "FREE") {
+    if (state.selectedTags.has(path) && state.selectedTags.size === 1) {
+      state.selectedTags.clear();
+    } else {
+      state.selectedTags.clear();
+      state.selectedTags.add(path);
+    }
+  } else {
+    if (state.selectedTags.has(path)) state.selectedTags.delete(path);
+    else state.selectedTags.add(path);
+  }
+  renderTagTree();
+  applyFilters();
+}
+
+function itemMatchesTag(item, selectedTag) {
+  if (selectedTag === "__UNTAGGED__") return item.tagsList.length === 0;
+  return item.tagsList.some((t) => t === selectedTag || t.startsWith(selectedTag + "/"));
+}
+
+function applyFilters() {
+  const q = state.search.trim().toLowerCase();
+  const selTags = [...state.selectedTags];
+
+  state.filtered = state.items.filter((item) => {
+    if (state.mediaType !== "all" && item.type !== state.mediaType) return false;
+    if (q && !item._hay.includes(q)) return false;
+    if (selTags.length > 0) {
+      if (state.tagMode === "AND") {
+        if (!selTags.every((t) => itemMatchesTag(item, t))) return false;
+      } else {
+        if (!selTags.some((t) => itemMatchesTag(item, t))) return false;
+      }
+    }
+    return true;
+  });
+
+  if (!state.filtered.some((it) => it.key === state.selectedKey)) {
+    state.selectedKey = state.filtered.length ? state.filtered[0].key : "";
+  }
+
+  document.getElementById("count-pill").textContent = state.filtered.length + " / " + state.items.length + " items";
+  document.getElementById("pills-count").textContent = state.filtered.length + " items";
+  document.getElementById("status-text").textContent =
+    state.mediaType === "all" ? "Showing all media types" : "Filter: " + state.mediaType;
+
+  renderPills();
+  renderViewerAndInfo();
+}
+
+const PILLS_BATCH_SIZE = 240;
+let renderedPillCount = 0;
+let activePillKey = "";
+const pillElByKey = new Map();
+const itemByKey = new Map();
+
+function buildPillElement(item) {
+  const pill = document.createElement("div");
+  pill.className = "media-pill" + (item.key === state.selectedKey ? " selected" : "");
+  pill.setAttribute("role", "button");
+  pill.setAttribute("data-key", item.key);
+  pill.tabIndex = 0;
+  pill.title = item.name + " (" + item.type + " \u2014 " + item.noteName + ")";
+
+  const dot = document.createElement("span");
+  dot.className = "pill-dot " + typeClass(item.type);
+
+  const name = document.createElement("span");
+  name.className = "pill-name";
+  name.textContent = item.name;
+
+  pill.appendChild(dot);
+  pill.appendChild(name);
+  if (item.type === "Link") {
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "pill-btn";
+    copyBtn.setAttribute("data-action", "copy");
+    copyBtn.title = "Copy URL for " + item.name;
+    copyBtn.setAttribute("aria-label", "Copy URL for " + item.name);
+    copyBtn.appendChild(svgIcon(COPY_ICON_PATHS));
+    pill.appendChild(copyBtn);
+  } else {
+    const dlBtn = document.createElement("button");
+    dlBtn.className = "pill-btn";
+    dlBtn.setAttribute("data-action", "download");
+    dlBtn.title = "Download " + item.name;
+    dlBtn.setAttribute("aria-label", "Download " + item.name);
+    dlBtn.appendChild(svgIcon(DL_ICON_PATHS));
+    pill.appendChild(dlBtn);
+  }
+  return pill;
+}
+
+function updateLoadMoreButton(wrap) {
+  const existing = document.getElementById("btn-load-more-pills");
+  if (existing) existing.remove();
+  const remaining = state.filtered.length - renderedPillCount;
+  if (remaining <= 0) return;
+  const moreBtn = document.createElement("button");
+  moreBtn.id = "btn-load-more-pills";
+  moreBtn.className = "btn btn-sm";
+  moreBtn.textContent = "Load more (" + remaining + " remaining)";
+  moreBtn.addEventListener("click", () => appendPillBatch(PILLS_BATCH_SIZE));
+  wrap.appendChild(moreBtn);
+}
+
+function appendPillBatch(batchSize) {
+  const wrap = document.getElementById("pills-wrap");
+  if (renderedPillCount >= state.filtered.length) return;
+  const existing = document.getElementById("btn-load-more-pills");
+  if (existing) existing.remove();
+
+  const end = Math.min(state.filtered.length, renderedPillCount + batchSize);
+  const frag = document.createDocumentFragment();
+  for (let i = renderedPillCount; i < end; i++) {
+    const item = state.filtered[i];
+    const pill = buildPillElement(item);
+    pillElByKey.set(item.key, pill);
+    frag.appendChild(pill);
+  }
+  renderedPillCount = end;
+  wrap.appendChild(frag);
+  updateLoadMoreButton(wrap);
+}
+
+function updateSelectedPill(nextKey, scrollIntoView) {
+  if (activePillKey && activePillKey !== nextKey) {
+    const prevEl = pillElByKey.get(activePillKey);
+    if (prevEl) prevEl.classList.remove("selected");
+  }
+  activePillKey = nextKey;
+  if (!nextKey) return;
+  const el = pillElByKey.get(nextKey);
+  if (el) {
+    el.classList.add("selected");
+    if (scrollIntoView && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+}
+
+function renderPills() {
+  const wrap = document.getElementById("pills-wrap");
+  const empty = document.getElementById("empty-state");
+  wrap.replaceChildren();
+  pillElByKey.clear();
+  itemByKey.clear();
+  renderedPillCount = 0;
+  activePillKey = state.selectedKey;
+
+  if (state.filtered.length === 0) {
+    empty.style.display = "flex";
+    return;
+  }
+  empty.style.display = "none";
+
+  for (const item of state.filtered) {
+    itemByKey.set(item.key, item);
+  }
+  appendPillBatch(PILLS_BATCH_SIZE);
+}
+
+function addInfoField(grid, label, value, isUrl) {
+  if (!value) return null;
+  const field = document.createElement("div");
+  field.className = "info-field";
+  const lbl = document.createElement("span");
+  lbl.className = "info-label";
+  lbl.textContent = label;
+  const val = document.createElement("span");
+  val.className = isUrl ? "info-url" : "info-value";
+  val.textContent = value;
+  field.appendChild(lbl);
+  field.appendChild(val);
+  grid.appendChild(field);
+  return val;
+}
+
+const PREVIEW_IMG_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"]);
+const PREVIEW_VID_EXTS = new Set(["mp4", "webm", "mov", "ogv"]);
+const PREVIEW_AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "aac", "flac"]);
+const PREVIEW_TEXT_EXTS = new Set(["txt", "md", "csv", "json", "log", "xml", "yaml", "yml"]);
+const CORS_PROXY_PREFIX = "https://plugins.amplenote.com/cors-proxy?apiurl=";
+const MAX_PREVIEW_BYTES = 15 * 1024 * 1024;
+const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
+let activePreviewBlobUrl = "";
+let activePreviewToken = 0;
+
+function revokeActivePreview() {
+  if (activePreviewBlobUrl) {
+    try { URL.revokeObjectURL(activePreviewBlobUrl); } catch {}
+    activePreviewBlobUrl = "";
+  }
+}
+
+function getAttachmentPreviewKind(format) {
+  const f = String(format || "").toLowerCase();
+  if (PREVIEW_IMG_EXTS.has(f)) return "image";
+  if (PREVIEW_VID_EXTS.has(f)) return "video";
+  if (PREVIEW_AUDIO_EXTS.has(f)) return "audio";
+  if (PREVIEW_TEXT_EXTS.has(f)) return "text";
+  return "";
+}
+
+function getMimeForPreview(kind, format) {
+  const f = String(format || "").toLowerCase();
+  if (kind === "text") return "text/plain;charset=utf-8";
+  if (kind === "image") return f === "jpg" ? "image/jpeg" : "image/" + f;
+  if (kind === "video") return f === "mov" ? "video/quicktime" : "video/" + f;
+  if (kind === "audio") {
+    if (f === "mp3") return "audio/mpeg";
+    if (f === "m4a") return "audio/mp4";
+    return "audio/" + f;
+  }
+  return "";
+}
+
+async function loadAttachmentPreview(item, stage, kind, dimsEl, token) {
+  const label = item.name || "attachment";
+  const loading = buildPlaceholderCard(item, "Loading " + kind.toUpperCase() + " preview\u2026");
+  stage.replaceChildren(loading);
+
+  try {
+    const signedUrl = await resolveItemUrl(item);
+    if (token !== activePreviewToken) return;
+    if (!signedUrl) {
+      stage.replaceChildren(buildPlaceholderCard(item, "Preview unavailable outside Amplenote embed \u2014 click Download to save"));
+      return;
+    }
+
+    const fetchUrl = CORS_PROXY_PREFIX + encodeURIComponent(signedUrl);
+    const resp = await fetch(fetchUrl);
+    if (token !== activePreviewToken) return;
+    if (!resp.ok) {
+      stage.replaceChildren(buildPlaceholderCard(item, "Preview failed (HTTP " + resp.status + ") \u2014 click Download to save"));
+      return;
+    }
+
+    const lenHeader = Number(resp.headers.get("content-length") || 0);
+    const maxBytes = kind === "text" ? MAX_TEXT_PREVIEW_BYTES : MAX_PREVIEW_BYTES;
+    if (lenHeader > maxBytes) {
+      stage.replaceChildren(buildPlaceholderCard(item, "File too large for inline preview (" + formatBytes(lenHeader) + ") \u2014 click Download to save"));
+      return;
+    }
+
+    if (kind === "text") {
+      const text = await resp.text();
+      if (token !== activePreviewToken) return;
+      if (text.length > MAX_TEXT_PREVIEW_BYTES) {
+        stage.replaceChildren(buildPlaceholderCard(item, "Text file too large for inline preview \u2014 click Download to save"));
+        return;
+      }
+      const pre = document.createElement("pre");
+      pre.className = "viewer-text-preview";
+      pre.textContent = text;
+      stage.replaceChildren(pre);
+      return;
+    }
+
+    const rawBlob = await resp.blob();
+    if (token !== activePreviewToken) return;
+    if (rawBlob.size > maxBytes) {
+      stage.replaceChildren(buildPlaceholderCard(item, "File too large for inline preview (" + formatBytes(rawBlob.size) + ") \u2014 click Download to save"));
+      return;
+    }
+
+    const mime = getMimeForPreview(kind, item.format) || rawBlob.type;
+    const blob = mime && rawBlob.type !== mime ? new Blob([rawBlob], { type: mime }) : rawBlob;
+    const blobUrl = URL.createObjectURL(blob);
+    activePreviewBlobUrl = blobUrl;
+
+    if (kind === "image") {
+      const img = document.createElement("img");
+      img.src = blobUrl;
+      img.alt = label;
+      img.addEventListener("load", () => {
+        if (dimsEl && img.naturalWidth && img.naturalHeight) {
+          dimsEl.textContent = img.naturalWidth + " \xD7 " + img.naturalHeight + " px";
+        }
+      });
+      img.addEventListener("error", () => {
+        stage.replaceChildren(buildPlaceholderCard(item, "Image preview unavailable \u2014 click Download to save"));
+      });
+      stage.replaceChildren(img);
+    } else if (kind === "video") {
+      const video = document.createElement("video");
+      video.src = blobUrl;
+      video.controls = true;
+      video.preload = "metadata";
+      video.addEventListener("error", () => {
+        stage.replaceChildren(buildPlaceholderCard(item, "Video preview unavailable \u2014 click Download to save"));
+      });
+      stage.replaceChildren(video);
+    } else if (kind === "audio") {
+      const wrap = document.createElement("div");
+      wrap.className = "viewer-placeholder";
+      const icon = document.createElement("div");
+      icon.className = "viewer-placeholder-icon";
+      icon.textContent = "\u{1F3B5}";
+      const title = document.createElement("div");
+      title.className = "viewer-placeholder-title";
+      title.textContent = label;
+      const audio = document.createElement("audio");
+      audio.className = "viewer-audio";
+      audio.controls = true;
+      audio.src = blobUrl;
+      wrap.appendChild(icon);
+      wrap.appendChild(title);
+      wrap.appendChild(audio);
+      stage.replaceChildren(wrap);
+    }
+  } catch (err) {
+    if (token !== activePreviewToken) return;
+    console.warn("[Media Viewer] Inline attachment preview failed:", err);
+    stage.replaceChildren(buildPlaceholderCard(item, "Inline preview unavailable \u2014 click Download to save"));
+  }
+}
+
+function renderViewerAndInfo() {
+  const stage = document.getElementById("viewer-stage");
+  const infoTitle = document.getElementById("info-title");
+  const infoBadge = document.getElementById("info-type-badge");
+  const infoGrid = document.getElementById("info-grid");
+  const infoActions = document.getElementById("info-actions");
+
+  activePreviewToken += 1;
+  const previewToken = activePreviewToken;
+  revokeActivePreview();
+
+  stage.replaceChildren();
+  infoGrid.replaceChildren();
+  infoActions.replaceChildren();
+
+  const item = state.filtered.find((it) => it.key === state.selectedKey);
+  if (!item) {
+    infoTitle.textContent = "File Info";
+    infoBadge.style.display = "none";
+    infoActions.style.display = "none";
+    const ph = document.createElement("div");
+    ph.className = "viewer-placeholder";
+    const icon = document.createElement("div");
+    icon.className = "viewer-placeholder-icon";
+    icon.textContent = "\u{1F4C1}";
+    const t = document.createElement("div");
+    t.className = "viewer-placeholder-title";
+    t.textContent = state.filtered.length ? "Select a media pill below" : "No media files found";
+    ph.appendChild(icon);
+    ph.appendChild(t);
+    stage.appendChild(ph);
+    return;
+  }
+
+  infoTitle.textContent = item.name;
+  infoBadge.textContent = item.type;
+  infoBadge.className = "type-badge " + typeClass(item.type);
+  infoBadge.style.display = "inline-flex";
+  infoActions.style.display = "flex";
+
+  let dimsEl = null;
+
+  if (item.type === "Image" && sanitizeHref(item.url)) {
+    const img = document.createElement("img");
+    img.src = sanitizeHref(item.url);
+    img.alt = item.name;
+    img.addEventListener("load", () => {
+      if (dimsEl && img.naturalWidth && img.naturalHeight) {
+        dimsEl.textContent = img.naturalWidth + " \xD7 " + img.naturalHeight + " px";
+      }
+    });
+    img.addEventListener("error", () => {
+      stage.replaceChildren(buildPlaceholderCard(item, "Image preview unavailable (broken or blocked)"));
+    });
+    stage.appendChild(img);
+  } else if (item.type === "Video" && sanitizeHref(item.url)) {
+    const video = document.createElement("video");
+    video.src = sanitizeHref(item.url);
+    video.controls = true;
+    video.preload = "metadata";
+    video.addEventListener("error", () => {
+      stage.replaceChildren(buildPlaceholderCard(item, "Video preview unavailable \u2014 click Download to save"));
+    });
+    stage.appendChild(video);
+  } else if (item.type === "Attachment" && item.uuid && getAttachmentPreviewKind(item.format)) {
+    const previewKind = getAttachmentPreviewKind(item.format);
+    if (hasHostBridge()) {
+      loadAttachmentPreview(item, stage, previewKind, dimsEl, previewToken);
+    } else {
+      stage.appendChild(buildPlaceholderCard(item, "Format: " + (item.format || "unknown").toUpperCase() + " \u2022 Open inside Amplenote to preview"));
+    }
+  } else {
+    const isPdf = item.type === "Attachment" && String(item.format || "").toLowerCase() === "pdf";
+    const sub = item.type === "Attachment"
+      ? (isPdf
+          ? "Inline PDF preview is blocked by Chrome inside Amplenote's sandbox \u2014 click Download to save"
+          : "Format: " + (item.format || "unknown").toUpperCase() + " \u2022 Amplenote attachment")
+      : item.url;
+    stage.appendChild(buildPlaceholderCard(item, sub));
+  }
+
+  addInfoField(infoGrid, "Note", item.noteName);
+  if (item.tagsList.length) {
+    const tf = document.createElement("div");
+    tf.className = "info-field";
+    const tl = document.createElement("span");
+    tl.className = "info-label";
+    tl.textContent = "Tags";
+    const tw = document.createElement("div");
+    tw.className = "info-tags";
+    for (const tag of item.tagsList) {
+      const chip = document.createElement("span");
+      chip.className = "info-tag";
+      chip.textContent = tag;
+      tw.appendChild(chip);
+    }
+    tf.appendChild(tl);
+    tf.appendChild(tw);
+    infoGrid.appendChild(tf);
+  }
+  addInfoField(infoGrid, "Format", (item.format || "\u2014").toUpperCase());
+  addInfoField(infoGrid, "Source / Host", item.host || (item.isAmplenote ? "Amplenote" : "External"));
+  addInfoField(infoGrid, "URL", item.url, true);
+  if (item.type === "Image") {
+    dimsEl = addInfoField(infoGrid, "Dimensions", "Loading\u2026");
+  }
+  if (item.created) addInfoField(infoGrid, "Created", item.created);
+  if (item.updated) addInfoField(infoGrid, "Updated", item.updated);
+
+  const mkBtn = (label, iconPaths, onClick) => {
+    const b = document.createElement("button");
+    b.className = "btn btn-sm";
+    if (iconPaths) b.appendChild(svgIcon(iconPaths));
+    const s = document.createElement("span");
+    s.textContent = label;
+    b.appendChild(s);
+    b.addEventListener("click", onClick);
+    return b;
+  };
+
+  if (item.type !== "Link") {
+    infoActions.appendChild(mkBtn("Download", DL_ICON_PATHS, () => downloadMediaItem(item)));
+  }
+  infoActions.appendChild(mkBtn("Copy URL", COPY_ICON_PATHS, () => copyText(item.url, "URL")));
+  infoActions.appendChild(mkBtn("Open Note", null, () => openNote(item)));
+}
+
+function buildPlaceholderCard(item, subtitle) {
+  const ph = document.createElement("div");
+  ph.className = "viewer-placeholder";
+  const icon = document.createElement("div");
+  icon.className = "viewer-placeholder-icon";
+  icon.textContent = typeEmoji(item.type);
+  const title = document.createElement("div");
+  title.className = "viewer-placeholder-title";
+  title.textContent = item.name;
+  const sub = document.createElement("div");
+  sub.className = "viewer-placeholder-sub";
+  sub.textContent = subtitle || "";
+  const actions = document.createElement("div");
+  actions.className = "viewer-placeholder-actions";
+
+  if (item.type === "Link") {
+    const copyB = document.createElement("button");
+    copyB.className = "btn";
+    copyB.appendChild(svgIcon(COPY_ICON_PATHS));
+    const cs = document.createElement("span");
+    cs.textContent = "Copy URL";
+    copyB.appendChild(cs);
+    copyB.addEventListener("click", () => copyText(item.url, "URL"));
+    actions.appendChild(copyB);
+  } else {
+    const dlB = document.createElement("button");
+    dlB.className = "btn";
+    dlB.appendChild(svgIcon(DL_ICON_PATHS));
+    const ds = document.createElement("span");
+    ds.textContent = "Download";
+    dlB.appendChild(ds);
+    dlB.addEventListener("click", () => downloadMediaItem(item));
+
+    const copyB = document.createElement("button");
+    copyB.className = "btn";
+    copyB.appendChild(svgIcon(COPY_ICON_PATHS));
+    const cs = document.createElement("span");
+    cs.textContent = "Copy URL";
+    copyB.appendChild(cs);
+    copyB.addEventListener("click", () => copyText(item.url, "URL"));
+
+    actions.appendChild(dlB);
+    actions.appendChild(copyB);
+  }
+  ph.appendChild(icon);
+  ph.appendChild(title);
+  ph.appendChild(sub);
+  ph.appendChild(actions);
+  return ph;
+}
+
+async function triggerDownloadText(content, filename, mime) {
+  if (hasHostBridge()) {
+    try {
+      const res = await callHost("saveExportFile", { content, filename, mime });
+      if (res && res.ok) return true;
+    } catch (err) {
+      console.warn("[Media Viewer] Host saveExportFile failed; falling back to anchor:", err);
+    }
+  }
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return true;
+}
+
+function getActiveFilterLabel() {
+  const parts = [];
+  if (state.mediaType !== "all") parts.push(state.mediaType);
+  if (state.selectedTags.size > 0) parts.push("Tags: " + [...state.selectedTags].join(", "));
+  if (state.search.trim()) parts.push('Search: "' + state.search.trim() + '"');
+  return parts.length ? parts.join(" \u2022 ") : "All Media";
+}
+
+async function exportFiltered(fmt) {
+  const rows = state.filtered;
+  if (!rows.length) {
+    showToast("Nothing to export");
+    return;
+  }
+  const stamp = new Date().toISOString().slice(0, 10);
+  if (fmt === "json") {
+    const clean = rows.map((r) => ({
+      name: r.name, type: r.type, format: r.format, url: r.url,
+      host: r.host, noteName: r.noteName, noteUuid: r.noteUuid,
+      tagsList: r.tagsList, created: r.created, updated: r.updated,
+    }));
+    await triggerDownloadText(JSON.stringify(clean, null, 2), "media-manager-" + stamp + ".json", "application/json");
+  } else if (fmt === "csv") {
+    const esc = (v) => {
+      const s = String(v ?? "");
+      const safe = /^[=+@\\t\\r-]/.test(s) ? "'" + s : s;
+      return '"' + safe.replace(/"/g, '""') + '"';
+    };
+    const header = "Name,Type,Format,URL,Host,Note Name,Note UUID,Tags,Created,Updated";
+    const lines = rows.map((r) =>
+      [r.name, r.type, r.format, r.url, r.host, r.noteName, r.noteUuid, r.tagsList.join("; "), r.created, r.updated]
+        .map(esc).join(",")
+    );
+    await triggerDownloadText([header, ...lines].join("\\n"), "media-manager-" + stamp + ".csv", "text/csv");
+  } else if (fmt === "md") {
+    const header = "| Name | Type | Format | Note | Tags | URL |\\n|---|---|---|---|---|---|";
+    const lines = rows.map((r) =>
+      "| " + [r.name, r.type, r.format, r.noteName, r.tagsList.join(", "), r.url].map((v) => String(v || "").replace(/\\|/g, "\\\\|")).join(" | ") + " |"
+    );
+    await triggerDownloadText([header, ...lines].join("\\n"), "media-manager-" + stamp + ".md", "text/markdown");
+  } else if (fmt === "txt") {
+    const blocks = rows.map((r) =>
+      [
+        "Name: " + r.name,
+        "Type: " + r.type,
+        "Format: " + (r.format || "\u2014").toUpperCase(),
+        "Note: " + r.noteName,
+        "Tags: " + (r.tagsList.join(", ") || "\u2014"),
+        "URL: " + r.url,
+      ].join("\\n")
+    );
+    await triggerDownloadText(blocks.join("\\n\\n---\\n\\n"), "media-manager-" + stamp + ".txt", "text/plain;charset=utf-8");
+  } else if (fmt === "html") {
+    const escHtml = (v) =>
+      String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    const tableRows = rows
+      .map((r) => {
+        const href = sanitizeHref(r.url);
+        const linkCell = href
+          ? '<a href="' + escHtml(href) + '" target="_blank" rel="noopener noreferrer">' + escHtml(r.name) + "</a>"
+          : escHtml(r.name);
+        return (
+          "<tr><td>" +
+          linkCell +
+          "</td><td>" +
+          escHtml(r.type) +
+          "</td><td>" +
+          escHtml((r.format || "\u2014").toUpperCase()) +
+          "</td><td>" +
+          escHtml(r.noteName) +
+          "</td><td>" +
+          escHtml(r.tagsList.join(", ")) +
+          "</td></tr>"
+        );
+      })
+      .join("\\n");
+    const doc =
+      '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+      "<title>Amplenote Media Manager Export</title>" +
+      "<style>body{font-family:system-ui,-apple-system,sans-serif;background:#0b0f19;color:#f1f5f9;padding:24px;margin:0}" +
+      "h1{font-size:20px;margin:0 0 16px}table{width:100%;border-collapse:collapse;background:#131b2e;border-radius:10px;overflow:hidden}" +
+      "th,td{padding:10px 12px;border-bottom:1px solid #26334f;text-align:left;font-size:13px}" +
+      "th{background:#182238;color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:.04em}" +
+      "a{color:#38bdf8;text-decoration:none}a:hover{text-decoration:underline}</style></head><body>" +
+      "<h1>Amplenote Media Manager Export (" + rows.length + " items)</h1>" +
+      "<table><thead><tr><th>Name</th><th>Type</th><th>Format</th><th>Note</th><th>Tags</th></tr></thead><tbody>" +
+      tableRows +
+      "</tbody></table></body></html>";
+    await triggerDownloadText(doc, "media-manager-" + stamp + ".html", "text/html");
+  }
+  showToast("Exported " + rows.length + " items as " + fmt.toUpperCase());
+}
+
+function wireEvents() {
+  document.getElementById("btn-theme").addEventListener("click", () => applyTheme(state.themeIdx + 1));
+  document.getElementById("btn-help").addEventListener("click", () => document.getElementById("help-modal").classList.add("open"));
+  document.getElementById("btn-help-close").addEventListener("click", () => document.getElementById("help-modal").classList.remove("open"));
+  document.getElementById("help-modal").addEventListener("click", (e) => {
+    if (e.target.id === "help-modal") document.getElementById("help-modal").classList.remove("open");
+  });
+  document.getElementById("btn-status-close").addEventListener("click", hideStatusModal);
+  document.getElementById("btn-status-x").addEventListener("click", hideStatusModal);
+
+  const toggleSidebar = () => {
+    state.sidebarOpen = !state.sidebarOpen;
+    document.getElementById("sidebar").classList.toggle("hidden", !state.sidebarOpen);
+    document.getElementById("sidebar-backdrop").classList.toggle("visible", state.sidebarOpen && window.innerWidth <= 760);
+    savePrefs();
+  };
+  document.getElementById("btn-sidebar").addEventListener("click", toggleSidebar);
+  document.getElementById("sidebar-backdrop").addEventListener("click", toggleSidebar);
+
+  const searchBar = document.getElementById("search-bar");
+  const searchInput = document.getElementById("search-input");
+  document.getElementById("btn-search").addEventListener("click", () => {
+    searchBar.classList.toggle("open");
+    if (searchBar.classList.contains("open")) searchInput.focus();
+  });
+  document.getElementById("btn-search-close").addEventListener("click", () => {
+    if (searchInput.value) {
+      searchInput.value = "";
+      state.search = "";
+      applyFilters();
+    } else {
+      searchBar.classList.remove("open");
+    }
+  });
+  const pillsWrap = document.getElementById("pills-wrap");
+  pillsWrap.addEventListener("click", (e) => {
+    const pill = e.target.closest(".media-pill");
+    if (!pill) return;
+    const key = pill.getAttribute("data-key");
+    const item = itemByKey.get(key);
+    if (!item) return;
+    const actionBtn = e.target.closest("[data-action]");
+    if (actionBtn) {
+      e.stopPropagation();
+      const action = actionBtn.getAttribute("data-action");
+      if (action === "copy") copyText(item.url, "URL");
+      else if (action === "download") downloadMediaItem(item);
+      return;
+    }
+    if (state.selectedKey === item.key) return;
+    state.selectedKey = item.key;
+    updateSelectedPill(item.key, false);
+    renderViewerAndInfo();
+  });
+  pillsWrap.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const pill = e.target.closest(".media-pill");
+    if (!pill || e.target.closest("[data-action]")) return;
+    const key = pill.getAttribute("data-key");
+    const item = itemByKey.get(key);
+    if (!item) return;
+    e.preventDefault();
+    if (state.selectedKey === item.key) return;
+    state.selectedKey = item.key;
+    updateSelectedPill(item.key, false);
+    renderViewerAndInfo();
+  });
+  pillsWrap.addEventListener("scroll", () => {
+    if (renderedPillCount >= state.filtered.length) return;
+    if (pillsWrap.scrollTop + pillsWrap.clientHeight >= pillsWrap.scrollHeight - 240) {
+      appendPillBatch(PILLS_BATCH_SIZE);
+    }
+  }, { passive: true });
+
+  const debouncedSearch = debounce(() => {
+    state.search = searchInput.value;
+    applyFilters();
+  }, 90);
+  searchInput.addEventListener("input", debouncedSearch);
+
+  const tagSearchInput = document.getElementById("tag-search");
+  const debouncedTagSearch = debounce(() => {
+    state.tagSearch = tagSearchInput.value;
+    renderTagTree();
+  }, 90);
+  tagSearchInput.addEventListener("input", debouncedTagSearch);
+  document.getElementById("btn-clear-tags").addEventListener("click", () => {
+    state.selectedTags.clear();
+    renderTagTree();
+    applyFilters();
+  });
+
+  const setTagMode = (mode) => {
+    state.tagMode = mode;
+    document.getElementById("btn-tag-free").classList.toggle("active", mode === "FREE");
+    document.getElementById("btn-tag-or").classList.toggle("active", mode === "OR");
+    document.getElementById("btn-tag-and").classList.toggle("active", mode === "AND");
+    if (mode === "FREE" && state.selectedTags.size > 1) {
+      const first = [...state.selectedTags][0];
+      state.selectedTags.clear();
+      state.selectedTags.add(first);
+      renderTagTree();
+    }
+    savePrefs();
+    applyFilters();
+  };
+  document.getElementById("btn-tag-free").addEventListener("click", () => setTagMode("FREE"));
+  document.getElementById("btn-tag-or").addEventListener("click", () => setTagMode("OR"));
+  document.getElementById("btn-tag-and").addEventListener("click", () => setTagMode("AND"));
+
+  document.querySelectorAll("[data-type]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.mediaType = btn.getAttribute("data-type");
+      document.querySelectorAll("[data-type]").forEach((b) => b.classList.toggle("active", b === btn));
+      buildTagTree(state.items);
+      for (const selected of [...state.selectedTags]) {
+        if (selected === "__UNTAGGED__") {
+          if (state.untaggedCount <= 0) state.selectedTags.delete(selected);
+        } else if (!state.items.some((it) => (state.mediaType === "all" || it.type === state.mediaType) && itemMatchesTag(it, selected))) {
+          state.selectedTags.delete(selected);
+        }
+      }
+      renderTagTree();
+      applyFilters();
+    });
+  });
+
+  document.getElementById("btn-reset-filters").addEventListener("click", () => {
+    state.selectedTags.clear();
+    state.search = "";
+    state.mediaType = "all";
+    searchInput.value = "";
+    document.querySelectorAll("[data-type]").forEach((b) => b.classList.toggle("active", b.getAttribute("data-type") === "all"));
+    buildTagTree(state.items);
+    renderTagTree();
+    applyFilters();
+  });
+
+  const expDrop = document.getElementById("export-dropdown");
+  document.getElementById("btn-export").addEventListener("click", (e) => {
+    e.stopPropagation();
+    expDrop.classList.toggle("open");
+  });
+  document.addEventListener("click", () => expDrop.classList.remove("open"));
+  expDrop.querySelectorAll("[data-export]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      exportFiltered(btn.getAttribute("data-export"));
+      expDrop.classList.remove("open");
+    });
+  });
+
+  if (hasHostBridge()) {
+    const refreshBtn = document.getElementById("btn-refresh");
+    const clearBtn = document.getElementById("btn-clear-cache");
+    const saveNoteBtn = document.getElementById("btn-save-note");
+    refreshBtn.style.display = "inline-flex";
+    clearBtn.style.display = "inline-flex";
+    saveNoteBtn.style.display = "inline-flex";
+
+    saveNoteBtn.addEventListener("click", async () => {
+      if (!state.filtered.length) {
+        showToast("No filtered items to save");
+        return;
+      }
+      showToast("Saving " + state.filtered.length + " items as a note\u2026");
+      try {
+        const payloadItems = state.filtered.map((r) => ({
+          name: r.name,
+          type: r.type,
+          format: r.format,
+          url: r.url,
+          noteName: r.noteName,
+          tagsList: r.tagsList,
+        }));
+        const res = await callHost("saveAsNote", {
+          items: payloadItems,
+          filterLabel: getActiveFilterLabel(),
+        });
+        if (res && res.ok) {
+          showToast("Saved note with " + res.count + " items");
+        } else {
+          showToast("Save failed: " + ((res && res.reason) || "Unknown error"));
+        }
+      } catch (err) {
+        showToast("Save failed: " + ((err && err.message) || err));
+      }
+    });
+
+    refreshBtn.addEventListener("click", async () => {
+      const prevItems = state.items;
+      const prevIds = new Set(prevItems.map((it) => it.noteUuid + "|" + it.type + "|" + it.url));
+      const startTime = Date.now();
+      const metaEl = document.getElementById("status-meta");
+      const updateBusyMeta = () => {
+        const secs = Math.floor((Date.now() - startTime) / 1000);
+        const lines = [
+          "Current index: " + prevItems.length + " items" + (CONFIG.noteCount ? " across " + CONFIG.noteCount + " notes" : ""),
+          "Elapsed: " + secs + "s \u2014 scanning attachments, images, videos & links",
+        ];
+        metaEl.textContent = lines.join("\\n");
+        metaEl.style.display = "block";
+      };
+
+      if (hideStatusModal._timer) clearInterval(hideStatusModal._timer);
+      showStatusModal("busy", "Refreshing Media Cache\u2026", "Rescanning your Amplenote notes for attachments, images, videos, and links. Please keep this tab open.");
+      updateBusyMeta();
+      hideStatusModal._timer = setInterval(updateBusyMeta, 1000);
+
+      try {
+        const res = await callHost("refresh");
+        if (hideStatusModal._timer) {
+          clearInterval(hideStatusModal._timer);
+          hideStatusModal._timer = null;
+        }
+        if (res && Array.isArray(res.items)) {
+          const newItems = res.items.map(normalizeItem);
+          const newIds = new Set(newItems.map((it) => it.noteUuid + "|" + it.type + "|" + it.url));
+          let added = 0;
+          let removed = 0;
+          for (const id of newIds) if (!prevIds.has(id)) added += 1;
+          for (const id of prevIds) if (!newIds.has(id)) removed += 1;
+
+          const counts = { Attachment: 0, Image: 0, Video: 0, Link: 0 };
+          for (const it of newItems) {
+            if (Object.prototype.hasOwnProperty.call(counts, it.type)) counts[it.type] += 1;
+          }
+
+          state.items = newItems;
+          CONFIG.noteCount = res.noteCount || 0;
+          buildTagTree(state.items);
+          renderTagTree();
+          applyFilters();
+          updateRefreshPill(res.refreshedAt, "scan");
+
+          const elapsedMs = Number.isFinite(res.durationMs) ? res.durationMs : (Date.now() - startTime);
+          const elapsedStr = elapsedMs >= 1000 ? (elapsedMs / 1000).toFixed(1) + "s" : elapsedMs + "ms";
+          const deltaStr = added === 0 && removed === 0
+            ? "No changes since last scan"
+            : [added ? "+" + added + " added" : "", removed ? "-" + removed + " removed" : ""].filter(Boolean).join(", ");
+          const cacheStr = res.cacheDegraded ? "In-memory fallback (localStorage quota exceeded)" : "Saved to browser cache";
+          const metaLines = [
+            "Total: " + state.items.length + " media items across " + (res.noteCount || 0) + " notes" +
+              (res.failedCount ? " (" + res.failedCount + " failed)" : ""),
+            "Breakdown: " + counts.Attachment + " attachments \u2022 " + counts.Image + " images \u2022 " + counts.Video + " videos \u2022 " + counts.Link + " links",
+            "Changes: " + deltaStr,
+            "Duration: " + elapsedStr + " \u2022 " + cacheStr,
+          ];
+          showStatusModal("done", "Refresh Complete", "Your media index is up to date.", metaLines.join("\\n"));
+        } else {
+          showStatusModal("error", "Refresh Failed", "Unexpected response from plugin.");
+        }
+      } catch (err) {
+        if (hideStatusModal._timer) {
+          clearInterval(hideStatusModal._timer);
+          hideStatusModal._timer = null;
+        }
+        showStatusModal("error", "Refresh Failed", String(err && err.message || err));
+      }
+    });
+
+    clearBtn.addEventListener("click", async () => {
+      try {
+        await callHost("clearCache");
+        showToast("Cache cleared \u2014 next open will rescan");
+        updateRefreshPill("", "");
+      } catch (err) {
+        showToast("Failed to clear cache");
+      }
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName || "").toLowerCase();
+    const inInput = tag === "input" || tag === "textarea";
+    if (e.key === "Escape") {
+      document.getElementById("help-modal").classList.remove("open");
+      if (!document.getElementById("btn-status-close").disabled) hideStatusModal();
+      expDrop.classList.remove("open");
+      if (inInput && searchInput.value) {
+        searchInput.value = "";
+        state.search = "";
+        applyFilters();
+      } else {
+        searchBar.classList.remove("open");
+      }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      searchBar.classList.add("open");
+      searchInput.focus();
+      return;
+    }
+    if (inInput) return;
+    if (e.key === "/") {
+      e.preventDefault();
+      searchBar.classList.add("open");
+      searchInput.focus();
+    } else if (e.key.toLowerCase() === "t") {
+      applyTheme(state.themeIdx + 1);
+    } else if (e.key === "?" || e.key.toLowerCase() === "h") {
+      document.getElementById("help-modal").classList.add("open");
+    } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      if (!state.filtered.length) return;
+      const idx = state.filtered.findIndex((it) => it.key === state.selectedKey);
+      const next = e.key === "ArrowRight"
+        ? (idx + 1) % state.filtered.length
+        : (idx - 1 + state.filtered.length) % state.filtered.length;
+      if (next >= renderedPillCount) {
+        appendPillBatch(next - renderedPillCount + PILLS_BATCH_SIZE);
+      }
+      state.selectedKey = state.filtered[next].key;
+      updateSelectedPill(state.selectedKey, true);
+      renderViewerAndInfo();
+    }
+  });
+}
+
+(function init() {
+  const savedTheme = safeStorageGet(CONFIG.themeKey);
+  if (savedTheme) {
+    const idx = THEMES.findIndex((t) => t.id === savedTheme);
+    if (idx >= 0) state.themeIdx = idx;
+  }
+  applyTheme(state.themeIdx);
+
+  const savedPrefs = safeStorageGet(CONFIG.prefsKey);
+  if (savedPrefs) {
+    try {
+      const p = JSON.parse(savedPrefs);
+      if (typeof p.sidebarOpen === "boolean") state.sidebarOpen = p.sidebarOpen;
+      if (p.tagMode === "FREE" || p.tagMode === "OR" || p.tagMode === "AND") state.tagMode = p.tagMode;
+    } catch {}
+  }
+
+  document.getElementById("sidebar").classList.toggle("hidden", !state.sidebarOpen);
+  document.getElementById("btn-tag-free").classList.toggle("active", state.tagMode === "FREE");
+  document.getElementById("btn-tag-or").classList.toggle("active", state.tagMode === "OR");
+  document.getElementById("btn-tag-and").classList.toggle("active", state.tagMode === "AND");
+
+  buildTagTree(state.items);
+  renderTagTree();
+  applyFilters();
+  updateRefreshPill(CONFIG.refreshedAt, CONFIG.loadMode);
+  wireEvents();
+
+  if (CONFIG.loadMode === "error" && CONFIG.scanError) {
+    showStatusModal("error", "Scan Failed", CONFIG.scanError);
+  } else if (CONFIG.cacheDegraded) {
+    showToast("Cache exceeds localStorage quota; using in-memory cache");
+  }
+})();
+${scriptClose}
+</body>
+</html>`;
+}
+
+// anp-14-media-manager/lib/features/viewer.js
+async function openMediaViewerFullScreen(app, options = {}) {
+  setPluginStatus(
+    app,
+    "Loading Media Manager\u2026 This may take time based on your system speed and number of notes."
+  );
+  try {
+    try {
+      await openFullScreenViewer(app, options);
+    } catch (err) {
+      console.error("[Media Manager] Failed to open Full Screen Viewer:", err);
+      await app.alert(
+        `Failed to open Media Manager Full Screen Viewer: ${err?.message || err}`
+      );
+      return;
+    }
+    try {
+      const { YYMMDD, HHMMSS } = getCurrentDateTime();
+      const scope = options.noteUuid ? `Single Note (${options.noteUuid})` : "All Notes (Cached)";
+      await logAuditEntry(
+        app,
+        `
+- **Media Manager Option:** Full Screen Viewer, **Scope:** ${scope}, **At:** ${YYMMDD}_${HHMMSS}.
+`
+      );
+    } catch (err) {
+      console.error("[Media Manager] Viewer opened but audit logging failed:", err);
+    }
+  } finally {
+    setPluginStatus(app, "");
+  }
+}
+async function renderMediaEmbed(app, args = {}) {
+  const normalizeTagArg = (value) => Array.isArray(value) ? value.filter((item) => typeof item === "string").join(",") : typeof value === "string" ? value : "";
+  const noteUuid = typeof args?.noteUuid === "string" ? args.noteUuid : "";
+  const tagNamesOr = normalizeTagArg(args?.tagNamesOr);
+  const tagNamesAnd = normalizeTagArg(args?.tagNamesAnd);
+  const isScoped = Boolean(noteUuid || tagNamesOr || tagNamesAnd);
+  let items = [];
+  let refreshedAt = "";
+  let noteCount = 0;
+  let failedCount = 0;
+  let title = "Amplenote Media Manager";
+  let loadMode = "scan";
+  let scanError = "";
+  let cacheDegraded = false;
+  if (!isScoped && !args?.refresh) {
+    const cached = loadMediaCache();
+    if (cached && Array.isArray(cached.items)) {
+      return buildMediaViewerHtml(cached.items, {
+        view: "fullscreen",
+        refreshedAt: cached.refreshedAt || "",
+        isEmbed: true,
+        title,
+        loadMode: "cache",
+        noteCount: cached.noteCount || 0,
+        failedCount: cached.failedCount || 0,
+        cacheDegraded: Boolean(cached.degraded)
+      });
+    }
+  }
+  setPluginStatus(
+    app,
+    "Scanning notes for attachments, images, videos, and links\u2026"
+  );
+  try {
+    const scanResult = await scanNotesMedia(app, {
+      noteUuid,
+      tagNamesOr,
+      tagNamesAnd
+    });
+    items = scanResult.items;
+    noteCount = scanResult.noteCount || 0;
+    failedCount = scanResult.failedCount || 0;
+    refreshedAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (!isScoped) {
+      const saved = saveMediaCache(items, refreshedAt, {
+        noteCount,
+        failedCount
+      });
+      cacheDegraded = Boolean(saved.degraded);
+    } else if (noteUuid) {
+      title = "Note Media Viewer";
+    }
+  } catch (err) {
+    console.error("[Media Manager] renderEmbed scan failed:", err);
+    scanError = err?.message || String(err);
+    const fallback = loadMediaCache();
+    if (fallback && Array.isArray(fallback.items) && fallback.items.length) {
+      items = fallback.items;
+      refreshedAt = fallback.refreshedAt || "";
+      noteCount = fallback.noteCount || 0;
+      failedCount = fallback.failedCount || 0;
+      loadMode = "cache";
+      scanError = "";
+      cacheDegraded = Boolean(fallback.degraded);
+    } else {
+      loadMode = "error";
+    }
+  } finally {
+    setPluginStatus(app, "");
+  }
+  return buildMediaViewerHtml(items, {
+    view: "fullscreen",
+    refreshedAt,
+    isEmbed: true,
+    title,
+    loadMode,
+    noteCount,
+    failedCount,
+    scanError,
+    scoped: isScoped,
+    cacheDegraded
+  });
+}
+async function handleMediaEmbedCall(app, action, payload) {
+  if (action === "refresh") {
+    const startMs = Date.now();
+    setPluginStatus(
+      app,
+      "Refreshing media cache\u2026 This may take time based on your system speed and number of notes."
+    );
+    try {
+      const { items, noteCount, failedCount } = await scanNotesMedia(app);
+      const refreshedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const durationMs = Math.max(0, Date.now() - startMs);
+      const saved = saveMediaCache(items, refreshedAt, {
+        noteCount,
+        failedCount
+      });
+      return {
+        items,
+        refreshedAt,
+        noteCount,
+        failedCount: failedCount || 0,
+        durationMs,
+        cacheDegraded: Boolean(saved.degraded)
+      };
+    } finally {
+      setPluginStatus(app, "");
+    }
+  }
+  if (action === "clearCache") {
+    clearMediaCache();
+    return { ok: true };
+  }
+  if (action === "openNote" && typeof payload === "string" && payload) {
+    await navigateToNote(app, payload);
+    return { ok: true };
+  }
+  if (action === "getAttachmentUrl" && typeof payload === "string" && payload) {
+    const url = await getAttachmentURLByUUID(app, payload);
+    return { url };
+  }
+  if (action === "downloadMedia" && payload && typeof payload === "object") {
+    const type = String(payload.type || "");
+    const uuid = typeof payload.uuid === "string" ? payload.uuid : "";
+    const rawUrl = typeof payload.url === "string" ? payload.url : "";
+    const filename = String(payload.name || "media");
+    setPluginStatus(app, `Downloading ${filename}\u2026`);
+    try {
+      let targetUrl = rawUrl;
+      if (type === "Attachment") {
+        if (!uuid) {
+          return { ok: false, reason: "Missing attachment UUID." };
+        }
+        targetUrl = await getAttachmentURLByUUID(app, uuid);
+      }
+      return await saveRemoteUrlViaHost(app, targetUrl, filename);
+    } catch (err) {
+      console.error("[Media Manager] downloadMedia failed:", err);
+      return {
+        ok: false,
+        reason: err?.message || String(err)
+      };
+    } finally {
+      setPluginStatus(app, "");
+    }
+  }
+  if (action === "saveExportFile" && payload && typeof payload === "object") {
+    const content = typeof payload.content === "string" ? payload.content : "";
+    const filename = String(payload.filename || "media-manager-export.txt");
+    const mime = String(payload.mime || "text/plain;charset=utf-8");
+    if (typeof app?.saveFile !== "function") {
+      return { ok: false, reason: "app.saveFile unavailable" };
+    }
+    try {
+      const blob = new Blob([content], { type: mime });
+      await app.saveFile(blob, filename);
+      return { ok: true, filename, size: blob.size };
+    } catch (err) {
+      console.error("[Media Manager] saveExportFile failed:", err);
+      return { ok: false, reason: err?.message || String(err) };
+    }
+  }
+  if (action === "saveAsNote" && payload && typeof payload === "object") {
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    const filterLabel = String(payload.filterLabel || "All Media");
+    const { YYMMDD, HHMMSS } = getCurrentDateTime();
+    const noteName = `Media Manager Snapshot (${filterLabel}) - ${YYMMDD}_${HHMMSS}`;
+    if (items.length === 0) {
+      return { ok: false, reason: "No filtered items to save." };
+    }
+    setPluginStatus(app, "Saving filtered media list as a note\u2026");
+    try {
+      const counts = { Attachment: 0, Image: 0, Video: 0, Link: 0 };
+      const rows = items.map((it) => {
+        const type = String(it.type || "Link");
+        if (Object.prototype.hasOwnProperty.call(counts, type)) counts[type] += 1;
+        const name = cleanDisplayText(it.name || "Untitled", {
+          decodeUrl: type !== "Link",
+          stripInlineMarkdown: type === "Link" || type === "Video"
+        }).replace(/\|/g, "\\|");
+        const noteNameClean = cleanDisplayText(it.noteName || "Untitled Note", {
+          stripInlineMarkdown: true
+        }).replace(/\|/g, "\\|");
+        const fmt = String(it.format || "\u2014").toUpperCase();
+        const tags = Array.isArray(it.tagsList) ? it.tagsList.join(", ") : "";
+        const url = String(it.url || "");
+        return `| ${name} | ${type} | ${fmt} | ${noteNameClean} | ${tags} | ${url} |`;
+      });
+      const content = [
+        `# Media Manager Snapshot`,
+        ``,
+        `- **Filter:** ${filterLabel}`,
+        `- **Total:** ${items.length} items (${counts.Attachment} attachments, ${counts.Image} images, ${counts.Video} videos, ${counts.Link} links)`,
+        `- **Generated:** ${YYMMDD}_${HHMMSS}`,
+        ``,
+        `| Name | Type | Format | Note | Tags | URL |`,
+        `| --- | --- | --- | --- | --- | --- |`,
+        ...rows,
+        ``
+      ].join("\n");
+      const noteUUID = await createReportNote(app, noteName, REPORT_TAG, content);
+      await logAuditEntry(
+        app,
+        `
+- **Media Manager Option:** Viewer Save as Note, **Filter:** ${filterLabel}, **Items:** ${items.length}, **At:** ${YYMMDD}_${HHMMSS}.
+`
+      );
+      if (noteUUID) {
+        await navigateToNote(app, noteUUID);
+      }
+      return { ok: true, noteUUID, noteName, count: items.length };
+    } catch (err) {
+      console.error("[Media Manager] saveAsNote failed:", err);
+      return { ok: false, reason: err?.message || String(err) };
+    } finally {
+      setPluginStatus(app, "");
+    }
+  }
+  return { ok: false, reason: `Unknown action: ${String(action)}` };
+}
+
 // anp-14-media-manager/media-manager.js
 var plugin = {
   appOption: {
+    "Viewer! (Full Screen)": openMediaViewerFullScreen,
     "Report!": runReport,
     "Lists!": runLists,
     "Download!": runDownload
   },
   linkOption: {
     Download: runLinkDownload
-  }
+  },
+  renderEmbed: renderMediaEmbed,
+  onEmbedCall: handleMediaEmbedCall
 };
 var media_manager_default = plugin;
 
