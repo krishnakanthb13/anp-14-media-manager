@@ -1,11 +1,21 @@
 (() => {
 // anp-14-media-manager/lib/constants.js
-var AMPLENOTE_IMAGES_PREFIX = "https://images.amplenote.com/";
+var AMPLENOTE_IMAGES_HOSTS = ["images.amplenote.com", "images-dev.amplenote.com"];
 var ATTACHMENT_HELP_URL = "https://www.amplenote.com/help/attachments#How_can_I_open_the_Manage_Files_view%2C_to_manage_my_attachments%3F";
-var getVideoRegex = () => /!\[([^\]]*)\]\((https:\/\/images\.amplenote\.com\/.*?\.(mp4|mov|mpg|webm))\)/gi;
-var getLinkRegex = () => /\[([^\]]+)\]\((?!\s*\))(?!attachment:\/\/)(?!https:\/\/images\.amplenote\.com\/)(?!https:\/\/www\.amplenote\.com\/notes\/)(.+?)\)/g;
+var CORS_PROXY_URL = "https://plugins.amplenote.com/cors-proxy";
+var CORS_PROXY_HOSTS = /* @__PURE__ */ new Set([
+  "images.amplenote.com",
+  "images-dev.amplenote.com",
+  "www.amplenote.com",
+  "public.amplenote.com",
+  "ample-attachments.s3.us-west-2.amazonaws.com",
+  "ample-attachments-dev.s3.us-west-2.amazonaws.com"
+]);
+var getVideoRegex = () => /!\[([^\]]*)\]\((https:\/\/images(?:-dev)?\.amplenote\.com\/[^)\s]*?\.(mp4|mov|mpg|webm)(?:[?#][^)\s]*)?)\)/gi;
 var UUID_REGEX = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+var NOTE_UUID_REGEX = /^(?:local-)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 var SCAN_BATCH_SIZE = 10;
+var CACHE_STALE_AFTER_MS = 24 * 60 * 60 * 1e3;
 var CACHE_KEYS = {
   MEDIA_DATA: "ANP_MediaManager_Cache_v1",
   THEME: "ANP_MediaManager_Theme_v1",
@@ -38,20 +48,33 @@ var ATTACHMENT_FILE_TYPES = [
   { type: "DOC", ext: ".doc" },
   { type: "PPTX", ext: ".pptx" },
   { type: "PPT", ext: ".ppt" },
-  { type: "PDF", ext: ".pdf" }
+  { type: "PDF", ext: ".pdf" },
+  { type: "JSON", ext: ".json" }
 ];
 var IMAGE_FILE_TYPES = [
   { type: "JPG", ext: ".jpg" },
   { type: "JPEG", ext: ".jpeg" },
   { type: "PNG", ext: ".png" },
   { type: "GIF", ext: ".gif" },
-  { type: "BMP", ext: ".bmp" }
+  { type: "BMP", ext: ".bmp" },
+  { type: "WEBP", ext: ".webp" }
 ];
 var VIDEO_FILE_TYPES = [
   { type: "MP4", ext: ".mp4" },
   { type: "MOV", ext: ".mov" },
   { type: "MPG", ext: ".mpg" },
   { type: "WEBM", ext: ".webm" }
+];
+var AUDIO_FILE_TYPES = [
+  { type: "AAC", ext: ".aac" },
+  { type: "MID", ext: ".mid" },
+  { type: "M4A", ext: ".m4a" },
+  { type: "MP3", ext: ".mp3" },
+  { type: "MPEG", ext: ".mpeg" },
+  { type: "MP4", ext: ".mp4", requiresAudioMime: true },
+  { type: "OGG", ext: ".ogg" },
+  { type: "WAV", ext: ".wav" },
+  { type: "FLAC", ext: ".flac" }
 ];
 var TAG_INPUTS = [
   {
@@ -79,7 +102,8 @@ var REPORT_PROMPT_CONFIG = {
           { label: "Basic - All MD []() Formats", value: "basic" },
           { label: "Advanced - Attachments", value: "attachments" },
           { label: "Advanced - Images", value: "amplenote-images" },
-          { label: "Advanced - Videos", value: "amplenote-videos" }
+          { label: "Advanced - Videos", value: "amplenote-videos" },
+          { label: "Advanced - Audio", value: "audio" }
         ]
       }
     ]
@@ -97,6 +121,7 @@ var LIST_PROMPT_CONFIG = {
           { label: "Attachments", value: "all-attachments" },
           { label: "Images", value: "all-images" },
           { label: "Videos", value: "all-videos" },
+          { label: "Audio", value: "all-audio" },
           { label: "Links", value: "all-links" }
         ]
       }
@@ -115,6 +140,7 @@ var DOWNLOAD_PROMPT_CONFIG = {
           { label: "Attachments", value: "all-attachments" },
           { label: "Images", value: "all-images" },
           { label: "Videos", value: "all-videos" },
+          { label: "Audio", value: "all-audio" },
           { label: "Links", value: "all-links" },
           { label: "All the above", value: "everything" }
         ]
@@ -135,14 +161,19 @@ var DOWNLOAD_PROMPT_CONFIG = {
 };
 
 // anp-14-media-manager/lib/utils/dateUtils.js
+var pad2 = (value) => String(value).padStart(2, "0");
 function getCurrentDateTime() {
   const now = /* @__PURE__ */ new Date();
-  const YYMMDD = now.toLocaleDateString("en-GB").split("/").reverse().join("");
-  const HHMMSS = now.toLocaleTimeString("en-GB", { hour12: false }).replace(/:/g, "");
+  const YYMMDD = String(now.getFullYear()) + pad2(now.getMonth() + 1) + pad2(now.getDate());
+  const HHMMSS = pad2(now.getHours()) + pad2(now.getMinutes()) + pad2(now.getSeconds());
   return { YYMMDD, HHMMSS };
 }
 function formatDateTime(dateTimeStr) {
-  const date = new Date(dateTimeStr);
+  if (dateTimeStr === null || dateTimeStr === void 0 || dateTimeStr === "") {
+    return "";
+  }
+  const date = dateTimeStr instanceof Date ? dateTimeStr : new Date(dateTimeStr);
+  if (Number.isNaN(date.getTime())) return "";
   return date.toLocaleString();
 }
 
@@ -235,12 +266,175 @@ function stripCodeContent(markdown) {
   }
   return stripInlineCodeSpans(out.join("\n"));
 }
+function extensionFromName(name) {
+  const clean = String(name || "").split(/[?#]/)[0].trim();
+  const dot = clean.lastIndexOf(".");
+  if (dot <= 0 || dot >= clean.length - 1) return "";
+  return clean.slice(dot + 1).toLowerCase();
+}
+function extensionFromNameOrMime(name, mime) {
+  const fromName = extensionFromName(name);
+  if (fromName) return fromName;
+  const type = String(mime || "").toLowerCase().trim();
+  if (type.includes("/")) {
+    const subtype = type.split("/")[1].split(";")[0].split("+")[0];
+    if (subtype) return subtype === "jpeg" ? "jpg" : subtype;
+  }
+  return "";
+}
+function formatFromUrl(url) {
+  const clean = String(url || "").split(/[?#]/)[0];
+  const tail = clean.split("/").pop() || "";
+  return extensionFromName(tail) || "url";
+}
+function dedupeMediaItems(items, keyFn) {
+  const source = Array.isArray(items) ? items : [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of source) {
+    const key = keyFn ? keyFn(item) : `${item?.type || ""}|${item?.url || item?.src || ""}|${item?.uuid || ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+function isExcludedLinkUrl(rawUrl) {
+  if (!/^https?:\/\//i.test(rawUrl)) return true;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (AMPLENOTE_IMAGES_HOSTS.includes(host)) return true;
+    if ((host === "www.amplenote.com" || host === "amplenote.com") && /^\/notes(?:\/|$)/i.test(parsed.pathname)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+function parseMarkdownLinks(markdown) {
+  const results = [];
+  if (!markdown || typeof markdown !== "string") return results;
+  const len = markdown.length;
+  let i = 0;
+  while (i < len) {
+    if (markdown[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (markdown[i] !== "[") {
+      i++;
+      continue;
+    }
+    if (i > 0 && markdown[i - 1] === "!") {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    let label = "";
+    let closed = -1;
+    while (j < len) {
+      const ch = markdown[j];
+      if (ch === "\\" && j + 1 < len) {
+        label += markdown[j + 1];
+        j += 2;
+        continue;
+      }
+      if (ch === "]") {
+        closed = j;
+        break;
+      }
+      if (ch === "\n" && markdown[j + 1] === "\n") break;
+      label += ch;
+      j++;
+    }
+    if (closed === -1) {
+      i++;
+      continue;
+    }
+    let k = closed + 1;
+    if (markdown[k] !== "(") {
+      i = closed + 1;
+      continue;
+    }
+    k++;
+    while (k < len && /\s/.test(markdown[k])) k++;
+    let dest = "";
+    if (markdown[k] === "<") {
+      k++;
+      const start = k;
+      while (k < len && markdown[k] !== ">" && markdown[k] !== "\n") k++;
+      if (markdown[k] !== ">") {
+        i = closed + 1;
+        continue;
+      }
+      dest = markdown.slice(start, k);
+      k++;
+    } else {
+      const start = k;
+      let depth = 0;
+      while (k < len) {
+        const ch = markdown[k];
+        if (ch === "\\" && k + 1 < len) {
+          k += 2;
+          continue;
+        }
+        if (ch === "(") {
+          depth += 1;
+          k++;
+          continue;
+        }
+        if (ch === ")") {
+          if (depth === 0) break;
+          depth -= 1;
+          k++;
+          continue;
+        }
+        if (ch === "\n" || ch === " " || ch === "	") break;
+        k++;
+      }
+      dest = markdown.slice(start, k);
+    }
+    while (k < len && /\s/.test(markdown[k])) k++;
+    if (k < len && (markdown[k] === '"' || markdown[k] === "'" || markdown[k] === "(")) {
+      const quote = markdown[k];
+      const closeQuote = quote === "(" ? ")" : quote;
+      let t = k + 1;
+      while (t < len && markdown[t] !== closeQuote) {
+        if (markdown[t] === "\\") t++;
+        t++;
+      }
+      if (markdown[t] === closeQuote) {
+        k = t + 1;
+        while (k < len && /\s/.test(markdown[k])) k++;
+      }
+    }
+    if (markdown[k] !== ")") {
+      i = closed + 1;
+      continue;
+    }
+    const url = dest.replace(/\\([()])/g, "$1").trim();
+    if (url && !isExcludedLinkUrl(url)) {
+      results.push({ name: label, url });
+    }
+    i = k + 1;
+  }
+  return results;
+}
 function splitImagesByHost(imagesAPI) {
   const ampleNoteImages = [];
   const nonAmpleNoteImages = [];
   for (const image of Array.isArray(imagesAPI) ? imagesAPI : []) {
     if (typeof image?.src !== "string") continue;
-    if (image.src.startsWith(AMPLENOTE_IMAGES_PREFIX)) {
+    let isAmplenote = false;
+    try {
+      const parsed = new URL(image.src);
+      isAmplenote = (parsed.protocol === "https:" || parsed.protocol === "http:") && AMPLENOTE_IMAGES_HOSTS.includes(parsed.hostname.toLowerCase());
+    } catch {
+      isAmplenote = false;
+    }
+    if (isAmplenote) {
       ampleNoteImages.push(image);
     } else {
       nonAmpleNoteImages.push(image);
@@ -251,29 +445,32 @@ function splitImagesByHost(imagesAPI) {
 function extractVideos(markdown) {
   const cleaned = stripCodeContent(markdown);
   if (!cleaned) return [];
-  return [...cleaned.matchAll(getVideoRegex())].map((match) => ({
+  const videos = [...cleaned.matchAll(getVideoRegex())].map((match) => ({
     name: match[1],
     url: match[2],
-    format: match[2].split(".").pop().toLowerCase()
+    format: String(match[3] || "").toLowerCase()
   }));
+  return dedupeMediaItems(videos, (video) => video.url);
 }
 function extractExternalLinks(markdown) {
   const cleaned = stripCodeContent(markdown);
   if (!cleaned) return [];
-  return [...cleaned.matchAll(getLinkRegex())].map((match) => ({
-    name: match[1],
-    url: match[2]
+  const links = parseMarkdownLinks(cleaned).map((link) => ({
+    name: link.name,
+    url: link.url
   }));
+  return dedupeMediaItems(links, (link) => link.url);
 }
 function extractDownloadLinks(markdown) {
   const cleaned = stripCodeContent(markdown);
   if (!cleaned) return [];
-  return [...cleaned.matchAll(getLinkRegex())].map((match) => ({
-    name: match[1],
-    url: match[2],
-    format: match[2].split("/").pop() || null,
+  const links = parseMarkdownLinks(cleaned).map((link) => ({
+    name: link.name,
+    url: link.url,
+    format: formatFromUrl(link.url),
     type: "Link"
   }));
+  return dedupeMediaItems(links, (link) => link.url);
 }
 function countAttachmentsByExtension(attachmentsAPI) {
   const counts = {
@@ -283,7 +480,8 @@ function countAttachmentsByExtension(attachmentsAPI) {
     doc: [],
     pptx: [],
     ppt: [],
-    pdf: []
+    pdf: [],
+    json: []
   };
   for (const attachment of Array.isArray(attachmentsAPI) ? attachmentsAPI : []) {
     const lower = String(attachment?.name || "").toLowerCase();
@@ -294,6 +492,41 @@ function countAttachmentsByExtension(attachmentsAPI) {
     else if (lower.endsWith(".pptx")) counts.pptx.push(attachment);
     else if (lower.endsWith(".ppt")) counts.ppt.push(attachment);
     else if (lower.endsWith(".pdf")) counts.pdf.push(attachment);
+    else if (lower.endsWith(".json")) counts.json.push(attachment);
+  }
+  return counts;
+}
+function isAudioAttachment(attachment) {
+  if (!attachment) return false;
+  const ext = extensionFromName(attachment.name);
+  const mime = String(attachment.type || attachment.mime || "").toLowerCase().trim();
+  if (ext === "aac" || ext === "mid" || ext === "m4a" || ext === "mp3" || ext === "mpeg" || ext === "ogg" || ext === "wav" || ext === "flac") {
+    return true;
+  }
+  if (ext === "mp4" && mime.startsWith("audio/")) return true;
+  return !ext && mime.startsWith("audio/");
+}
+function countAudioByFormat(attachmentsAPI) {
+  const counts = {
+    aac: [],
+    mid: [],
+    m4a: [],
+    mp3: [],
+    mpeg: [],
+    mp4: [],
+    ogg: [],
+    wav: [],
+    flac: []
+  };
+  for (const attachment of Array.isArray(attachmentsAPI) ? attachmentsAPI : []) {
+    if (!isAudioAttachment(attachment)) continue;
+    const ext = extensionFromNameOrMime(
+      attachment?.name,
+      attachment?.type || attachment?.mime
+    );
+    if (Object.prototype.hasOwnProperty.call(counts, ext)) {
+      counts[ext].push(attachment);
+    }
   }
   return counts;
 }
@@ -303,15 +536,17 @@ function countImagesByExtension(imagesAPI) {
     png: [],
     gif: [],
     bmp: [],
+    webp: [],
     others: []
   };
   for (const image of Array.isArray(imagesAPI) ? imagesAPI : []) {
-    const cleanSrc = String(image?.src || "").split("?")[0].toLowerCase();
+    const cleanSrc = String(image?.src || "").split(/[?#]/)[0].toLowerCase();
     if (cleanSrc.endsWith(".jpg") || cleanSrc.endsWith(".jpeg")) {
       counts.jpg.push(image);
     } else if (cleanSrc.endsWith(".png")) counts.png.push(image);
     else if (cleanSrc.endsWith(".gif")) counts.gif.push(image);
     else if (cleanSrc.endsWith(".bmp")) counts.bmp.push(image);
+    else if (cleanSrc.endsWith(".webp")) counts.webp.push(image);
     else counts.others.push(image);
   }
   return counts;
@@ -332,40 +567,43 @@ function countVideosByFormat(videos) {
   return counts;
 }
 function mapAttachmentItems(attachmentsAPI) {
-  return (Array.isArray(attachmentsAPI) ? attachmentsAPI : []).map((link) => {
+  const mapped = (Array.isArray(attachmentsAPI) ? attachmentsAPI : []).filter(
+    (link) => link && typeof link.uuid === "string" && link.uuid.trim()
+  ).map((link) => {
     const name = String(link?.name || "");
-    const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
     return {
       name,
-      url: `attachment://${link?.uuid || ""}`,
-      format: ext,
+      url: `attachment://${link.uuid}`,
+      format: extensionFromNameOrMime(name, link?.type),
       type: "Attachment"
     };
   });
+  return dedupeMediaItems(mapped, (item) => item.url);
 }
 function mapImageItems(imagesAPI) {
-  return (Array.isArray(imagesAPI) ? imagesAPI : []).map((link) => {
+  const mapped = (Array.isArray(imagesAPI) ? imagesAPI : []).map((link) => {
     const src = String(link?.src || "");
-    const cleanSrc = src.split("?")[0];
+    const cleanSrc = src.split(/[?#]/)[0];
     const name = cleanSrc.split("/").pop() || src;
-    const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
     return {
       name,
       url: src,
-      format: ext,
+      format: extensionFromName(name),
       type: "Image"
     };
   });
+  return dedupeMediaItems(mapped, (item) => item.url);
 }
 function mapVideoItems(markdown) {
   const cleaned = stripCodeContent(markdown);
   if (!cleaned) return [];
-  return [...cleaned.matchAll(getVideoRegex())].map((match) => ({
+  const videos = [...cleaned.matchAll(getVideoRegex())].map((match) => ({
     name: match[1],
     url: match[2],
-    format: match[2].split(".").pop().toLowerCase(),
+    format: String(match[3] || "").toLowerCase(),
     type: "Video"
   }));
+  return dedupeMediaItems(videos, (item) => item.url);
 }
 
 // anp-14-media-manager/lib/utils/formatters.js
@@ -400,18 +638,18 @@ function cleanDisplayText(value, options = {}) {
   text = decodeHtmlEntities(text);
   if (stripInlineMarkdown) {
     text = text.replace(/==([^=]+?)==/g, "$1");
-    text = text.replace(/\^([^\^]+?)\^/g, "$1");
+    text = text.replace(/\^([^^]+?)\^/g, "$1");
     text = text.replace(/\*\*([^*]+?)\*\*/g, "$1");
     text = text.replace(/__([^_]+?)__/g, "$1");
     text = text.replace(/~~([^~]+?)~~/g, "$1");
     text = text.replace(/~([^~]+?)~/g, "$1");
     text = text.replace(/`([^`]+?)`/g, "$1");
     text = text.replace(
-      /(^|[\s(\[{"'])\*([^*\s](?:[^*]*[^*\s])?)\*(?=$|[\s)\]}"'.,!?;:])/g,
+      /(^|[\s([{"'])\*([^*\s](?:[^*]*[^*\s])?)\*(?=$|[\s)\]}"'.,!?;:])/g,
       "$1$2"
     );
     text = text.replace(
-      /(^|[\s(\[{"'])_([^_\s](?:[^_]*[^_\s])?)_(?=$|[\s)\]}"'.,!?;:])/g,
+      /(^|[\s([{"'])_([^_\s](?:[^_]*[^_\s])?)_(?=$|[\s)\]}"'.,!?;:])/g,
       "$1$2"
     );
   }
@@ -419,7 +657,7 @@ function cleanDisplayText(value, options = {}) {
   return text.replace(/\s+/g, " ").trim();
 }
 function convertBrackets(inputString) {
-  return inputString.replace(/]\n\[/g, ",");
+  return String(inputString ?? "").replace(/]\s*\[/g, ",");
 }
 function getDownloadHeader(dwFormat) {
   if (dwFormat === "download_md") {
@@ -438,18 +676,46 @@ function sanitizeCsvCell(value) {
   const neutralized = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
   return `"${neutralized.replace(/"/g, '""')}"`;
 }
+function escapeMarkdownTableCell(value) {
+  return String(value ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+function normalizeTags(tags) {
+  if (Array.isArray(tags)) {
+    return tags.filter((tag) => tag != null && String(tag).trim()).map(String);
+  }
+  if (typeof tags === "string") {
+    return tags.split(",").map((tag) => tag.trim()).filter(Boolean);
+  }
+  return [];
+}
 function formatDownloadEntries(items, note, dwFormat, objectType) {
   if (!Array.isArray(items) || items.length === 0) return "";
   const cleanNoteName = cleanDisplayText(note.name, { stripInlineMarkdown: true }) || String(note.name ?? "");
+  const noteTags = normalizeTags(note.tags);
+  const noteTagsText = noteTags.join(", ");
   const cleanItemName = (link) => {
     const isFile = link.type === "Image" || link.type === "Video" || link.type === "Attachment";
     const stripMd = link.type === "Link" || link.type === "Video";
-    return cleanDisplayText(link.name, { decodeUrl: isFile, stripInlineMarkdown: stripMd }) || String(link.name ?? "");
+    return cleanDisplayText(link.name, {
+      decodeUrl: isFile,
+      stripInlineMarkdown: stripMd
+    }) || String(link.name ?? "");
   };
+  const linkFormat = (link) => link.format == null || link.format === "" ? "" : String(link.format);
   if (dwFormat === "download_md") {
-    const rows = items.map(
-      (link) => `|${cleanNoteName}|${note.uuid}|${note.tags}|${cleanItemName(link)}|${link.url}|${link.format}|${link.type}|${objectType}|`
-    ).join("\n");
+    const rows = items.map((link) => {
+      const cells = [
+        cleanNoteName,
+        note.uuid,
+        noteTagsText,
+        cleanItemName(link),
+        link.url,
+        linkFormat(link) || "\u2014",
+        link.type,
+        objectType
+      ];
+      return `|${cells.map(escapeMarkdownTableCell).join("|")}|`;
+    }).join("\n");
     return `${rows}
 `;
   }
@@ -458,10 +724,10 @@ function formatDownloadEntries(items, note, dwFormat, objectType) {
       (link) => [
         cleanNoteName,
         note.uuid,
-        note.tags,
+        noteTagsText,
         cleanItemName(link),
         link.url,
-        link.format,
+        linkFormat(link),
         link.type,
         objectType
       ].map(sanitizeCsvCell).join(",")
@@ -474,10 +740,10 @@ function formatDownloadEntries(items, note, dwFormat, objectType) {
       (link) => `
 Note Name: ${cleanNoteName},
 Note UUID: ${note.uuid},
-Note Tags: ${note.tags},
+Note Tags: ${noteTagsText},
 Link Name: ${cleanItemName(link)},
 Link URL: ${link.url},
-Link Format: ${link.format},
+Link Format: ${linkFormat(link) || "\u2014"},
 Link Type: ${link.type},
 Object Type: ${objectType}
 `
@@ -489,10 +755,10 @@ Object Type: ${objectType}
     const jsonLinks = items.map((link) => ({
       noteName: cleanNoteName,
       noteUUID: note.uuid,
-      noteTags: note.tags,
+      noteTags,
       linkName: cleanItemName(link),
       linkURL: link.url,
-      linkFormat: link.format,
+      linkFormat: linkFormat(link) || null,
       linkType: link.type,
       objectType
     }));
@@ -503,6 +769,7 @@ Object Type: ${objectType}
 }
 
 // anp-14-media-manager/lib/utils/cacheUtils.js
+var CACHE_SCHEMA_VERSION = 1;
 var inMemoryMediaCache = null;
 function loadMediaCache(key = CACHE_KEYS.MEDIA_DATA) {
   if (inMemoryMediaCache && key === CACHE_KEYS.MEDIA_DATA) {
@@ -527,6 +794,7 @@ function loadMediaCache(key = CACHE_KEYS.MEDIA_DATA) {
 }
 function saveMediaCache(items, refreshedAt = (/* @__PURE__ */ new Date()).toISOString(), meta = {}, key = CACHE_KEYS.MEDIA_DATA) {
   const payload = {
+    schemaVersion: CACHE_SCHEMA_VERSION,
     items: Array.isArray(items) ? items : [],
     refreshedAt,
     noteCount: Number.isFinite(meta.noteCount) ? meta.noteCount : 0,
@@ -593,12 +861,20 @@ function normalizeTagFilter(value) {
 function tagListMatches(itemTags, targetTag) {
   return itemTags.some((t) => t === targetTag || t.startsWith(`${targetTag}/`));
 }
-function groupCachedMediaByNote(tagNamesOr, tagNamesAnd) {
+function groupCachedMediaByNote(tagNamesOr, tagNamesAnd, options = {}) {
   const cached = loadMediaCache();
   if (!cached || !Array.isArray(cached.items) || cached.items.length === 0) {
     return null;
   }
   if (cached.degraded) return null;
+  if (cached.schemaVersion !== CACHE_SCHEMA_VERSION) return null;
+  const maxAgeMs = Number.isFinite(options.maxAgeMs) ? options.maxAgeMs : CACHE_STALE_AFTER_MS;
+  if (maxAgeMs > 0 && cached.refreshedAt) {
+    const refreshed = new Date(cached.refreshedAt).getTime();
+    if (Number.isFinite(refreshed) && Date.now() - refreshed > maxAgeMs) {
+      return null;
+    }
+  }
   const tagsOr = normalizeTagFilter(tagNamesOr);
   const tagsAnd = normalizeTagFilter(tagNamesAnd);
   const byNote = /* @__PURE__ */ new Map();
@@ -628,7 +904,11 @@ function groupCachedMediaByNote(tagNamesOr, tagNamesAnd) {
       byNote.set(uuid, bucket);
     }
     if (item.type === "Attachment") {
-      bucket.attachments.push({ name: item.name, uuid: item.uuid });
+      bucket.attachments.push({
+        name: item.name,
+        uuid: item.uuid,
+        ...item.mime ? { type: item.mime } : {}
+      });
     } else if (item.type === "Image") {
       bucket.images.push({ src: item.url });
     } else if (item.type === "Video") {
@@ -648,7 +928,13 @@ function groupCachedMediaByNote(tagNamesOr, tagNamesAnd) {
 
 // anp-14-media-manager/lib/ui/reportTemplates.js
 var dashOrCount = (count) => count === 0 ? 0 : count;
-var safeNoteTitle = (name) => cleanDisplayText(name, { stripInlineMarkdown: true }) || "Untitled Note";
+var safeNoteTitle = (name) => escapeMarkdownTableCell(
+  cleanDisplayText(name, { stripInlineMarkdown: true }) || "Untitled Note"
+);
+var safeTags = (tags) => {
+  const text = Array.isArray(tags) ? tags.filter(Boolean).join(", ") : String(tags ?? "");
+  return escapeMarkdownTableCell(text);
+};
 function buildBasicReportHeader(tagNamesAnd, tagNamesOr) {
   return `
 # Welcome to your Markdown Media Manager: Report (Basic). <!-- {"collapsed":true} -->
@@ -665,7 +951,7 @@ ${HORIZONTAL_LINE}
 `;
 }
 function buildBasicReportRow(note, counts) {
-  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${note.tags} | ${dashOrCount(counts.attachments)} | ${dashOrCount(counts.images)} | ${dashOrCount(counts.ampleNoteImages)} | ${dashOrCount(counts.nonAmpleNoteImages)} | ${dashOrCount(counts.videos)} | ${dashOrCount(counts.links)} |
+  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${safeTags(note.tags)} | ${dashOrCount(counts.attachments)} | ${dashOrCount(counts.images)} | ${dashOrCount(counts.ampleNoteImages)} | ${dashOrCount(counts.nonAmpleNoteImages)} | ${dashOrCount(counts.videos)} | ${dashOrCount(counts.links)} |
 `;
 }
 function buildBasicReportFooter() {
@@ -679,19 +965,20 @@ Here you can find the count of All Attachments in Table format. For the selected
 - **\`.docx\`** \u{1F7E6} | **\`.doc\`** \u{1F7E6} \u2014 Microsoft Word documents, frequently used for creating text documents with formatting, images, and other media.
 - **\`.pptx\`** \u{1F7E7} | **\`.ppt\`** \u{1F7E7} \u2014 PowerPoint presentations, used for creating slide shows with text, images, and multimedia elements.
 - **\`.pdf\`** \u{1F7E0} \u2014 Portable Document Format, a widely-used format for presenting documents that appear the same across different devices.
+- **\`.json\`** \u{1F7E8} \u2014 JSON data files.
 > **Note:** More details on built-in Attachment Manager (For a Particular Note): [Link](${ATTACHMENT_HELP_URL}) 
 ${HORIZONTAL_LINE}
-| \`Note\` \u{1F517} | \`Tags\` \u{1F3F7}\uFE0F | \`.xlsx\` \u{1F7E9} | \`.xls\` \u{1F7E9} | \`.docx\` \u{1F7E6} | \`.doc\` \u{1F7E6} | \`.pptx\` \u{1F7E7} | \`.ppt\` \u{1F7E7} | \`.pdf\` \u{1F7E0} |
-|---------|---------|----------|---------|----------|--------|----------|---------|---------|
-|| **Total Sum** |=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|
+| \`Note\` \u{1F517} | \`Tags\` \u{1F3F7}\uFE0F | \`.xlsx\` \u{1F7E9} | \`.xls\` \u{1F7E9} | \`.docx\` \u{1F7E6} | \`.doc\` \u{1F7E6} | \`.pptx\` \u{1F7E7} | \`.ppt\` \u{1F7E7} | \`.pdf\` \u{1F7E0} | \`.json\` \u{1F7E8} |
+|---------|---------|----------|---------|----------|--------|----------|---------|---------|----------|
+|| **Total Sum** |=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|
 `;
 }
 function buildAttachmentsReportRow(note, counts) {
-  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${note.tags} | ${dashOrCount(counts.xlsx.length)} | ${dashOrCount(counts.xls.length)} | ${dashOrCount(counts.docx.length)} | ${dashOrCount(counts.doc.length)} | ${dashOrCount(counts.pptx.length)} | ${dashOrCount(counts.ppt.length)} | ${dashOrCount(counts.pdf.length)} |
+  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${safeTags(note.tags)} | ${dashOrCount(counts.xlsx.length)} | ${dashOrCount(counts.xls.length)} | ${dashOrCount(counts.docx.length)} | ${dashOrCount(counts.doc.length)} | ${dashOrCount(counts.pptx.length)} | ${dashOrCount(counts.ppt.length)} | ${dashOrCount(counts.pdf.length)} | ${dashOrCount((counts.json || []).length)} |
 `;
 }
 function buildAttachmentsReportFooter() {
-  return "|| **Total Sum** |=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|\n";
+  return "|| **Total Sum** |=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|\n";
 }
 function buildImagesReportHeader(tagNamesAnd, tagNamesOr) {
   return `
@@ -701,19 +988,20 @@ Here you can find the count of most common Image extensions in Table format. For
 - **\`.png\`** \u{1F5BC}\uFE0F \u2014 PNG image files, often used for web graphics and images requiring transparency, with lossless compression.
 - **\`.gif\`** \u{1F39E}\uFE0F \u2014 GIF image files, popular for simple animations and web graphics, limited to 256 colors.
 - **\`.bmp\`** \u{1F5BC}\uFE0F \u2014 BMP files, uncompressed and typically large, used for storing high-quality images in older systems.
+- **\`.webp\`** \u{1F5BC}\uFE0F \u2014 WebP image files, modern format with strong compression and transparency support.
 > **Note:** More details on built-in Attachment Manager (For a Particular Note): [Link](${ATTACHMENT_HELP_URL}) 
 ${HORIZONTAL_LINE}
-| \`Note\` \u{1F517} | \`Tags\` \u{1F3F7}\uFE0F | \`.jpg/.jpeg\` \u{1F5BC}\uFE0F | \`.png\` \u{1F5BC}\uFE0F | \`.gif\` \u{1F39E}\uFE0F | \`.bmp\` \u{1F5BC}\uFE0F | \`Others\` \u{1F5BC}\uFE0F |
-|---------|---------|------------|------|------|------|--------|
-|| **Total Sum** |=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|
+| \`Note\` \u{1F517} | \`Tags\` \u{1F3F7}\uFE0F | \`.jpg/.jpeg\` \u{1F5BC}\uFE0F | \`.png\` \u{1F5BC}\uFE0F | \`.gif\` \u{1F39E}\uFE0F | \`.bmp\` \u{1F5BC}\uFE0F | \`.webp\` \u{1F5BC}\uFE0F | \`Others\` \u{1F5BC}\uFE0F |
+|---------|---------|------------|------|------|------|-------|--------|
+|| **Total Sum** |=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|
 `;
 }
 function buildImagesReportRow(note, counts) {
-  return `| [${note.name || "Untitled Note"}](https://www.amplenote.com/notes/${note.uuid}) | ${note.tags} | ${dashOrCount(counts.jpg.length)} | ${dashOrCount(counts.png.length)} | ${dashOrCount(counts.gif.length)} | ${dashOrCount(counts.bmp.length)} | ${dashOrCount(counts.others.length)} |
+  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${safeTags(note.tags)} | ${dashOrCount(counts.jpg.length)} | ${dashOrCount(counts.png.length)} | ${dashOrCount(counts.gif.length)} | ${dashOrCount(counts.bmp.length)} | ${dashOrCount((counts.webp || []).length)} | ${dashOrCount(counts.others.length)} |
 `;
 }
 function buildImagesReportFooter() {
-  return "|| **Total Sum** |=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|\n";
+  return "|| **Total Sum** |=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|\n";
 }
 function buildVideosReportHeader(tagNamesAnd, tagNamesOr) {
   return `
@@ -731,11 +1019,30 @@ ${HORIZONTAL_LINE}
 `;
 }
 function buildVideosReportRow(note, counts) {
-  return `| [${note.name || "Untitled Note"}](https://www.amplenote.com/notes/${note.uuid}) | ${note.tags} | ${dashOrCount(counts.mp4.length)} | ${dashOrCount(counts.mov.length)} | ${dashOrCount(counts.mpg.length)} | ${dashOrCount(counts.webm.length)} |
+  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${safeTags(note.tags)} | ${dashOrCount(counts.mp4.length)} | ${dashOrCount(counts.mov.length)} | ${dashOrCount(counts.mpg.length)} | ${dashOrCount(counts.webm.length)} |
 `;
 }
 function buildVideosReportFooter() {
   return "|| **Total Sum** |=sum(above)|=sum(above)|=sum(above)|=sum(above)|\n";
+}
+function buildAudioReportHeader(tagNamesAnd, tagNamesOr) {
+  return `
+# Welcome to your Markdown Media Manager: Report (Advanced - Audio). <!-- {"collapsed":true} -->
+Here you can find the count of supported Audio attachment extensions in Table format. For the selected tags: (AND:\`${tagNamesAnd}\`; OR: \`${tagNamesOr}\`) of:
+- **\`.aac\`**, **\`.mid\`**, **\`.m4a\`**, **\`.mp3\`**, **\`.mpeg\`**, **\`.mp4\`** (audio MIME), **\`.ogg\`**, **\`.wav\`**, **\`.flac\`**
+> **Note:** More details on built-in Attachment Manager (For a Particular Note): [Link](${ATTACHMENT_HELP_URL}) 
+${HORIZONTAL_LINE}
+| \`Note\` \u{1F517} | \`Tags\` \u{1F3F7}\uFE0F | \`.aac\` \u{1F3B5} | \`.mid\` \u{1F3B5} | \`.m4a\` \u{1F3B5} | \`.mp3\` \u{1F3B5} | \`.mpeg\` \u{1F3B5} | \`.mp4\` \u{1F3B5} | \`.ogg\` \u{1F3B5} | \`.wav\` \u{1F3B5} | \`.flac\` \u{1F3B5} |
+|---------|---------|---------|---------|---------|---------|----------|---------|---------|---------|----------|
+|| **Total Sum** |=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|=sum(below)|
+`;
+}
+function buildAudioReportRow(note, counts) {
+  return `| [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) | ${safeTags(note.tags)} | ${dashOrCount((counts.aac || []).length)} | ${dashOrCount((counts.mid || []).length)} | ${dashOrCount((counts.m4a || []).length)} | ${dashOrCount((counts.mp3 || []).length)} | ${dashOrCount((counts.mpeg || []).length)} | ${dashOrCount((counts.mp4 || []).length)} | ${dashOrCount((counts.ogg || []).length)} | ${dashOrCount((counts.wav || []).length)} | ${dashOrCount((counts.flac || []).length)} |
+`;
+}
+function buildAudioReportFooter() {
+  return "|| **Total Sum** |=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|=sum(above)|\n";
 }
 function buildListHeader(objectType, listFormat, tagNamesAnd, tagNamesOr) {
   if (objectType === "all-attachments") {
@@ -778,6 +1085,17 @@ Here you can find the List of Videos in \`${listFormat}\` format. For the select
 ${HORIZONTAL_LINE}
 `;
   }
+  if (objectType === "all-audio") {
+    return `
+# Welcome to your Markdown Media Manager. <!-- {"collapsed":true} -->
+Here you can find the List of Audio attachments in \`${listFormat}\` format. For the selected tags: (AND:\`${tagNamesAnd}\`; OR: \`${tagNamesOr}\`) of:
+- **\`.aac\`**, **\`.mid\`**, **\`.m4a\`**, **\`.mp3\`**, **\`.mpeg\`**, **\`.mp4\`** (audio MIME), **\`.ogg\`**, **\`.wav\`**, **\`.flac\`**
+> **Object Type Selection:** Audio.
+> **Note:** Using the Link Option, you can \`download\` the Audio attachment.
+> **Note:** More details on built-in Attachment Manager (For a Particular Note): [Link](${ATTACHMENT_HELP_URL}) 
+${HORIZONTAL_LINE}
+`;
+  }
   if (objectType === "all-links") {
     return `
 # Welcome to your Markdown Media Manager. <!-- {"collapsed":true} -->
@@ -792,7 +1110,7 @@ ${HORIZONTAL_LINE}
 function buildNoteSectionHeader(note) {
   return `## Note: [${safeNoteTitle(note.name)}](https://www.amplenote.com/notes/${note.uuid}) <!-- {"collapsed":true} -->
 
-<mark>Tags:</mark> ${note.tags}
+<mark>Tags:</mark> ${safeTags(note.tags)}
 
 <mark>Created:</mark> ${formatDateTime(note.created)}
 
@@ -803,9 +1121,19 @@ ${HORIZONTAL_LINE}
 }
 
 // anp-14-media-manager/lib/api/notesApi.js
+var SAFE_IDENTIFIER_PATTERN = /^(?:local-)?[A-Za-z0-9][A-Za-z0-9_-]*$/;
+function isValidUuid(value, options = {}) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 80) return false;
+  const { allowLocal = true } = options;
+  return (allowLocal ? NOTE_UUID_REGEX : UUID_REGEX).test(trimmed);
+}
 function assertUUID(uuid, label = "noteUUID") {
-  if (!uuid || typeof uuid !== "string") {
-    throw new Error(`Invalid ${label}: expected a non-empty string.`);
+  if (typeof uuid !== "string" || !uuid.trim() || uuid.length > 80 || !SAFE_IDENTIFIER_PATTERN.test(uuid)) {
+    throw new Error(
+      `Invalid ${label}: expected a non-empty identifier without path characters.`
+    );
   }
 }
 function yieldToEventLoop() {
@@ -917,7 +1245,9 @@ async function createReportNote(app, noteName, tagName, content) {
 async function navigateToNote(app, noteUUID) {
   assertUUID(noteUUID);
   try {
-    await app.navigate(`https://www.amplenote.com/notes/${noteUUID}`);
+    await app.navigate(
+      `https://www.amplenote.com/notes/${encodeURIComponent(noteUUID)}`
+    );
   } catch (err) {
     console.error(`Failed to navigate to note ${noteUUID}:`, err);
     throw err;
@@ -935,7 +1265,8 @@ async function getNoteContentByUUID(app, uuid) {
 async function getNoteAttachmentsByUUID(app, uuid) {
   assertUUID(uuid);
   try {
-    return await app.getNoteAttachments({ uuid });
+    const attachments = await app.getNoteAttachments({ uuid });
+    return Array.isArray(attachments) ? attachments : [];
   } catch (err) {
     console.error(`Failed to get attachments for note ${uuid}:`, err);
     throw err;
@@ -944,7 +1275,8 @@ async function getNoteAttachmentsByUUID(app, uuid) {
 async function getNoteImagesByUUID(app, uuid) {
   assertUUID(uuid);
   try {
-    return await app.getNoteImages({ uuid });
+    const images = await app.getNoteImages({ uuid });
+    return Array.isArray(images) ? images : [];
   } catch (err) {
     console.error(`Failed to get images for note ${uuid}:`, err);
     throw err;
@@ -968,7 +1300,7 @@ async function openFullScreenViewer(app, initialArgs = {}) {
   if (pluginUUID && typeof app.navigate === "function") {
     try {
       await app.navigate(
-        `https://www.amplenote.com/notes/plugins/${pluginUUID}`
+        `https://www.amplenote.com/notes/plugins/${encodeURIComponent(pluginUUID)}`
       );
     } catch (err) {
       console.warn(
@@ -984,6 +1316,10 @@ function getHostname(url) {
   } catch {
     return "";
   }
+}
+function isAmplenoteImageUrl(url) {
+  const host = getHostname(url).toLowerCase();
+  return AMPLENOTE_IMAGES_HOSTS.includes(host);
 }
 async function scanNotesMedia(app, options = {}) {
   const { noteUuid = "", tagNamesOr = "", tagNamesAnd = "" } = options;
@@ -1006,79 +1342,103 @@ async function scanNotesMedia(app, options = {}) {
   for (let i = 0; i < notes.length; i++) {
     const note = notes[i];
     try {
-      const [markdown, attachmentsAPI, imagesAPI] = await Promise.all([
+      const results = await Promise.allSettled([
         getNoteContentByUUID(app, note.uuid),
         getNoteAttachmentsByUUID(app, note.uuid),
         getNoteImagesByUUID(app, note.uuid)
       ]);
-      const noteName = note.name || "Untitled Note";
-      const noteUrl = `https://www.amplenote.com/notes/${note.uuid}`;
-      const tagsList = Array.isArray(note.tags) ? note.tags.filter(Boolean) : [];
-      const created = note.created ? formatDateTime(note.created) : "";
-      const updated = note.updated ? formatDateTime(note.updated) : "";
-      const base = { noteName, noteUuid: note.uuid, noteUrl, tagsList, created, updated };
-      for (const att of Array.isArray(attachmentsAPI) ? attachmentsAPI : []) {
-        const name = String(att?.name || "Attachment");
-        const uuid = String(att?.uuid || "");
-        const format = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
-        pushUnique({
-          ...base,
-          name,
-          url: `attachment://${uuid}`,
-          uuid,
-          format,
-          type: "Attachment",
-          host: "amplenote-attachment",
-          isAmplenote: true
-        });
-      }
-      for (const img of Array.isArray(imagesAPI) ? imagesAPI : []) {
-        const src = String(img?.src || "");
-        if (!src) continue;
-        const cleanSrc = src.split("?")[0];
-        const name = cleanSrc.split("/").pop() || src;
-        const format = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
-        const isAmplenote = src.startsWith(AMPLENOTE_IMAGES_PREFIX);
-        pushUnique({
-          ...base,
-          name,
-          url: src,
-          uuid: "",
-          format,
-          type: "Image",
-          host: isAmplenote ? "images.amplenote.com" : getHostname(src),
-          isAmplenote
-        });
-      }
-      const videos = extractVideos(markdown);
-      for (const vid of videos) {
-        pushUnique({
-          ...base,
-          name: vid.name || vid.url.split("/").pop() || "Video",
-          url: vid.url,
-          uuid: "",
-          format: String(vid.format || "").toLowerCase(),
-          type: "Video",
-          host: getHostname(vid.url) || "images.amplenote.com",
-          isAmplenote: vid.url.startsWith(AMPLENOTE_IMAGES_PREFIX)
-        });
-      }
-      const links = extractExternalLinks(markdown);
-      for (const lnk of links) {
-        const url = String(lnk?.url || "");
-        if (!url) continue;
-        const pathTail = url.split("?")[0].split("#")[0].split("/").pop() || "";
-        const format = pathTail.includes(".") ? pathTail.split(".").pop().toLowerCase() : "url";
-        pushUnique({
-          ...base,
-          name: lnk.name || url,
-          url,
-          uuid: "",
-          format,
-          type: "Link",
-          host: getHostname(url),
-          isAmplenote: false
-        });
+      const rejected = results.filter((r) => r.status === "rejected");
+      if (rejected.length === results.length) {
+        failedCount += 1;
+        console.error(
+          "[Media Manager] Error scanning note:",
+          note?.uuid,
+          rejected.map((r) => r.reason)
+        );
+      } else {
+        if (rejected.length > 0) {
+          console.warn(
+            "[Media Manager] Partial media scan for note:",
+            note?.uuid,
+            rejected.map((r) => r.reason)
+          );
+        }
+        const markdown = results[0].status === "fulfilled" ? String(results[0].value ?? "") : "";
+        const attachmentsAPI = results[1].status === "fulfilled" && Array.isArray(results[1].value) ? results[1].value : [];
+        const imagesAPI = results[2].status === "fulfilled" && Array.isArray(results[2].value) ? results[2].value : [];
+        const noteName = note.name || "Untitled Note";
+        const noteUrl = `https://www.amplenote.com/notes/${encodeURIComponent(note.uuid)}`;
+        const tagsList = Array.isArray(note.tags) ? [...new Set(note.tags.filter(Boolean).map(String))] : [];
+        const base = {
+          noteName,
+          noteUuid: note.uuid,
+          noteUrl,
+          tagsList,
+          created: note.created ? String(note.created) : "",
+          updated: note.updated ? String(note.updated) : ""
+        };
+        for (const att of attachmentsAPI) {
+          const uuid = String(att?.uuid || "").trim();
+          if (!uuid) continue;
+          const name = String(att?.name || "Attachment");
+          pushUnique({
+            ...base,
+            name,
+            url: `attachment://${uuid}`,
+            uuid,
+            format: extensionFromNameOrMime(name, att?.type),
+            ...att?.type ? { mime: String(att.type) } : {},
+            type: "Attachment",
+            host: "amplenote-attachment",
+            isAmplenote: true
+          });
+        }
+        for (const img of imagesAPI) {
+          const src = String(img?.src || "");
+          if (!src) continue;
+          const cleanSrc = src.split(/[?#]/)[0];
+          const name = cleanSrc.split("/").pop() || src;
+          const isAmplenote = isAmplenoteImageUrl(src);
+          pushUnique({
+            ...base,
+            name,
+            url: src,
+            uuid: "",
+            format: extensionFromName(name),
+            type: "Image",
+            host: isAmplenote ? "images.amplenote.com" : getHostname(src),
+            isAmplenote
+          });
+        }
+        const videos = extractVideos(markdown);
+        for (const vid of videos) {
+          const cleanUrl = vid.url.split(/[?#]/)[0];
+          pushUnique({
+            ...base,
+            name: vid.name || cleanUrl.split("/").pop() || "Video",
+            url: vid.url,
+            uuid: "",
+            format: String(vid.format || "").toLowerCase(),
+            type: "Video",
+            host: getHostname(vid.url) || "images.amplenote.com",
+            isAmplenote: isAmplenoteImageUrl(vid.url)
+          });
+        }
+        const links = extractExternalLinks(markdown);
+        for (const lnk of links) {
+          const url = String(lnk?.url || "");
+          if (!url) continue;
+          pushUnique({
+            ...base,
+            name: lnk.name || url,
+            url,
+            uuid: "",
+            format: formatFromUrl(url),
+            type: "Link",
+            host: getHostname(url),
+            isAmplenote: false
+          });
+        }
       }
     } catch (err) {
       failedCount += 1;
@@ -1100,38 +1460,43 @@ async function logAuditEntry(app, auditReport) {
   try {
     let auditNoteUUID = await app.settings?.[AUDIT_SETTING_KEY];
     if (auditNoteUUID && typeof app.findNote === "function") {
-      const existing = await app.findNote({ uuid: auditNoteUUID });
-      if (!existing) {
+      try {
+        const existing = await app.findNote({ uuid: auditNoteUUID });
+        if (!existing) {
+          console.warn(
+            `[Media Manager] Stored audit note UUID "${auditNoteUUID}" did not resolve; recreating.`
+          );
+          auditNoteUUID = null;
+        }
+      } catch (lookupErr) {
         console.warn(
-          `[Media Manager] Stored audit note UUID "${auditNoteUUID}" did not resolve; recreating.`
+          `[Media Manager] Audit note lookup failed for "${auditNoteUUID}"; attempting to append anyway.`,
+          lookupErr
         );
-        auditNoteUUID = null;
       }
     }
     if (!auditNoteUUID) {
       auditNoteUUID = await app.createNote(AUDIT_NOTE_NAME, REPORT_TAG);
       await app.setSetting(AUDIT_SETTING_KEY, auditNoteUUID);
     }
-    await app.insertNoteContent({ uuid: auditNoteUUID }, auditReport);
+    await app.insertNoteContent({ uuid: auditNoteUUID }, auditReport, {
+      atEnd: true
+    });
   } catch (err) {
     console.error("Failed to write Media Manager audit log:", err);
   }
 }
 
 // anp-14-media-manager/lib/api/downloadHelper.js
-var CORS_PROXY_URL = "https://plugins.amplenote.com/cors-proxy";
-var CORS_PROXY_HOSTS = /* @__PURE__ */ new Set([
-  "images.amplenote.com",
-  "images-dev.amplenote.com",
-  "www.amplenote.com",
-  "public.amplenote.com",
-  "ample-attachments.s3.us-west-2.amazonaws.com",
-  "ample-attachments-dev.s3.us-west-2.amazonaws.com"
-]);
+var WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+var MAX_FILENAME_LENGTH = 200;
 function buildProxiedFetchUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    if (parsed.protocol !== "https:") {
+      return "";
+    }
+    if (parsed.username || parsed.password || parsed.port) {
       return "";
     }
     if (CORS_PROXY_HOSTS.has(parsed.hostname.toLowerCase())) {
@@ -1144,8 +1509,30 @@ function buildProxiedFetchUrl(rawUrl) {
     return "";
   }
 }
+function stripUnsafeFilenameChars(value) {
+  let out = "";
+  for (const ch of String(value ?? "")) {
+    const code = ch.codePointAt(0);
+    if (code <= 31 || /[<>:"/\\|?*]/.test(ch)) {
+      out += "_";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 function sanitizeDownloadFilename(name, fallback = "media") {
-  const cleaned = String(name || "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+  let cleaned = stripUnsafeFilenameChars(name).replace(/\.{2,}/g, ".").replace(/^\.+/, "").trim().replace(/[. ]+$/g, "");
+  if (!cleaned) cleaned = fallback;
+  if (WINDOWS_RESERVED_NAME.test(cleaned)) {
+    cleaned = "_" + cleaned;
+  }
+  if (cleaned.length > MAX_FILENAME_LENGTH) {
+    const dot = cleaned.lastIndexOf(".");
+    const extension = dot > 0 && cleaned.length - dot <= 16 ? cleaned.slice(dot) : "";
+    cleaned = cleaned.slice(0, MAX_FILENAME_LENGTH - extension.length) + extension;
+  }
+  cleaned = cleaned.replace(/[. ]+$/g, "");
   return cleaned || fallback;
 }
 async function saveRemoteUrlViaHost(app, targetUrl, filename) {
@@ -1192,11 +1579,23 @@ async function downloadTextFile(resultText, filename, timestamp, app) {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(objectURL);
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(objectURL);
+    } catch {
+    }
+  }, 1500);
 }
 function triggerAttachmentDownload(attachmentURL) {
+  let parsed;
+  try {
+    parsed = new URL(attachmentURL);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
   const a = document.createElement("a");
-  a.href = attachmentURL;
+  a.href = parsed.href;
   a.download = "";
   document.body.appendChild(a);
   a.click();
@@ -1204,7 +1603,26 @@ function triggerAttachmentDownload(attachmentURL) {
 }
 
 // anp-14-media-manager/lib/features/report.js
+var VALID_OBJECT_TYPES = /* @__PURE__ */ new Set([
+  "basic",
+  "attachments",
+  "amplenote-images",
+  "amplenote-videos",
+  "audio"
+]);
 var hasAnyItems = (counts) => Object.values(counts).some((group) => group.length > 0);
+var dedupeAttachments = (items) => dedupeMediaItems(
+  items,
+  (item) => item?.uuid ? `uuid:${item.uuid}` : `name:${item?.name || ""}`
+);
+var dedupeImages = (items) => dedupeMediaItems(items, (item) => `src:${item?.src || ""}`);
+function formatCacheNote() {
+  const cached = loadMediaCache();
+  const when = formatDateTime(cached?.refreshedAt) || cached?.refreshedAt || "unknown";
+  return `> **Data source:** Cached media index refreshed at ${when}.
+
+`;
+}
 async function runReport(app) {
   let result;
   try {
@@ -1226,24 +1644,52 @@ async function runReport(app) {
     app.alert(MISSING_SELECTION_MESSAGE);
     return;
   }
+  if (!VALID_OBJECT_TYPES.has(objectType)) {
+    await app.alert(`Invalid object type selected: ${objectType}`);
+    return;
+  }
   setPluginStatus(app, "Generating Media Manager report\u2026");
   try {
     const cachedNotes = groupCachedMediaByNote(tagNamesOr, tagNamesAnd);
     const notes = cachedNotes || await fetchFilteredNotes(app, tagNamesOr, tagNamesAnd);
     const reportParts = [];
+    const cacheNote = cachedNotes ? formatCacheNote() : "";
     if (objectType === "basic") {
       reportParts.push(buildBasicReportHeader(tagNamesAnd, tagNamesOr));
+      if (cacheNote) reportParts.push(cacheNote);
       for (const note of notes) {
         try {
-          const [markdown, attachmentsAPI, imagesAPI] = cachedNotes ? [null, note.attachments, note.images] : await Promise.all([
-            getNoteContentByUUID(app, note.uuid),
-            getNoteAttachmentsByUUID(app, note.uuid),
-            getNoteImagesByUUID(app, note.uuid)
-          ]);
+          let markdown = "";
+          let attachmentsAPI = [];
+          let imagesAPI = [];
+          if (cachedNotes) {
+            attachmentsAPI = dedupeAttachments(note.attachments);
+            imagesAPI = dedupeImages(note.images);
+          } else {
+            const results = await Promise.allSettled([
+              getNoteContentByUUID(app, note.uuid),
+              getNoteAttachmentsByUUID(app, note.uuid),
+              getNoteImagesByUUID(app, note.uuid)
+            ]);
+            if (results.every((r) => r.status === "rejected")) {
+              console.warn(
+                `Error processing note ${note.uuid}. Skipping.`,
+                results.map((r) => r.reason)
+              );
+              continue;
+            }
+            markdown = results[0].status === "fulfilled" ? String(results[0].value ?? "") : "";
+            attachmentsAPI = dedupeAttachments(
+              results[1].status === "fulfilled" ? results[1].value : []
+            );
+            imagesAPI = dedupeImages(
+              results[2].status === "fulfilled" ? results[2].value : []
+            );
+          }
           const { ampleNoteImages, nonAmpleNoteImages } = splitImagesByHost(imagesAPI);
-          const ampleNoteVideos = cachedNotes ? note.videos : extractVideos(markdown);
-          const links = cachedNotes ? note.links : extractExternalLinks(markdown);
-          if (attachmentsAPI.length > 0 || imagesAPI.length > 0 || ampleNoteImages.length > 0 || nonAmpleNoteImages.length > 0 || ampleNoteVideos.length > 0 || links.length > 0) {
+          const ampleNoteVideos = cachedNotes ? dedupeMediaItems(note.videos, (item) => item?.url || "") : extractVideos(markdown);
+          const links = cachedNotes ? dedupeMediaItems(note.links, (item) => item?.url || "") : extractExternalLinks(markdown);
+          if (attachmentsAPI.length > 0 || imagesAPI.length > 0 || ampleNoteVideos.length > 0 || links.length > 0) {
             reportParts.push(
               buildBasicReportRow(note, {
                 attachments: attachmentsAPI.length,
@@ -1263,9 +1709,12 @@ async function runReport(app) {
     }
     if (objectType === "attachments") {
       reportParts.push(buildAttachmentsReportHeader(tagNamesAnd, tagNamesOr));
+      if (cacheNote) reportParts.push(cacheNote);
       for (const note of notes) {
         try {
-          const attachmentsAPI = cachedNotes ? note.attachments : await getNoteAttachmentsByUUID(app, note.uuid);
+          const attachmentsAPI = cachedNotes ? dedupeAttachments(note.attachments) : dedupeAttachments(
+            await getNoteAttachmentsByUUID(app, note.uuid)
+          );
           const counts = countAttachmentsByExtension(attachmentsAPI);
           if (hasAnyItems(counts)) {
             reportParts.push(buildAttachmentsReportRow(note, counts));
@@ -1278,9 +1727,10 @@ async function runReport(app) {
     }
     if (objectType === "amplenote-images") {
       reportParts.push(buildImagesReportHeader(tagNamesAnd, tagNamesOr));
+      if (cacheNote) reportParts.push(cacheNote);
       for (const note of notes) {
         try {
-          const imagesAPI = cachedNotes ? note.images : await getNoteImagesByUUID(app, note.uuid);
+          const imagesAPI = cachedNotes ? dedupeImages(note.images) : dedupeImages(await getNoteImagesByUUID(app, note.uuid));
           const counts = countImagesByExtension(imagesAPI);
           if (hasAnyItems(counts)) {
             reportParts.push(buildImagesReportRow(note, counts));
@@ -1293,9 +1743,10 @@ async function runReport(app) {
     }
     if (objectType === "amplenote-videos") {
       reportParts.push(buildVideosReportHeader(tagNamesAnd, tagNamesOr));
+      if (cacheNote) reportParts.push(cacheNote);
       for (const note of notes) {
         try {
-          const ampleNoteVideos = cachedNotes ? note.videos : extractVideos(await getNoteContentByUUID(app, note.uuid));
+          const ampleNoteVideos = cachedNotes ? dedupeMediaItems(note.videos, (item) => item?.url || "") : extractVideos(await getNoteContentByUUID(app, note.uuid));
           const counts = countVideosByFormat(ampleNoteVideos);
           if (hasAnyItems(counts)) {
             reportParts.push(buildVideosReportRow(note, counts));
@@ -1306,6 +1757,24 @@ async function runReport(app) {
       }
       reportParts.push(buildVideosReportFooter());
     }
+    if (objectType === "audio") {
+      reportParts.push(buildAudioReportHeader(tagNamesAnd, tagNamesOr));
+      if (cacheNote) reportParts.push(cacheNote);
+      for (const note of notes) {
+        try {
+          const attachmentsAPI = cachedNotes ? dedupeAttachments(note.attachments) : dedupeAttachments(
+            await getNoteAttachmentsByUUID(app, note.uuid)
+          );
+          const counts = countAudioByFormat(attachmentsAPI);
+          if (hasAnyItems(counts)) {
+            reportParts.push(buildAudioReportRow(note, counts));
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
+        }
+      }
+      reportParts.push(buildAudioReportFooter());
+    }
     const markdownReport = reportParts.join("");
     const { YYMMDD, HHMMSS } = getCurrentDateTime();
     const newNoteName = `MD Media Manager: Report ${YYMMDD}_${HHMMSS}`;
@@ -1315,8 +1784,9 @@ async function runReport(app) {
       REPORT_TAG,
       markdownReport
     );
+    const cacheSuffix = cachedNotes ? "; Data: Cached" : "; Data: Live scan";
     const auditReport = `
-- **Media Manager Option:** Report!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}; **Note:** [${newNoteName}](https://www.amplenote.com/notes/${noteUUID}), **At:** ${YYMMDD}_${HHMMSS}.
+- **Media Manager Option:** Report!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}${cacheSuffix}; **Note:** [${newNoteName}](https://www.amplenote.com/notes/${noteUUID}), **At:** ${YYMMDD}_${HHMMSS}.
 
 `;
     await logAuditEntry(app, auditReport);
@@ -1330,7 +1800,29 @@ async function runReport(app) {
 }
 
 // anp-14-media-manager/lib/features/lists.js
-var hasExt = (value, ext) => String(value || "").split("?")[0].toLowerCase().endsWith(ext);
+var VALID_OBJECT_TYPES2 = /* @__PURE__ */ new Set([
+  "all-attachments",
+  "all-images",
+  "all-videos",
+  "all-audio",
+  "all-links"
+]);
+var hasExt = (value, ext) => String(value || "").split(/[?#]/)[0].toLowerCase().endsWith(ext);
+var dedupeAttachments2 = (items) => dedupeMediaItems(
+  (Array.isArray(items) ? items : []).filter(
+    (item) => item && String(item.uuid || "").trim()
+  ),
+  (item) => `uuid:${item.uuid}`
+);
+var dedupeImages2 = (items) => dedupeMediaItems(items, (item) => `src:${item?.src || ""}`);
+var dedupeByUrl = (items) => dedupeMediaItems(items, (item) => `url:${item?.url || ""}`);
+function formatCacheNote2() {
+  const cached = loadMediaCache();
+  const when = formatDateTime(cached?.refreshedAt) || cached?.refreshedAt || "unknown";
+  return `> **Data source:** Cached media index refreshed at ${when}.
+
+`;
+}
 async function runLists(app) {
   let result;
   try {
@@ -1353,6 +1845,10 @@ async function runLists(app) {
     app.alert(MISSING_SELECTION_MESSAGE);
     return;
   }
+  if (!VALID_OBJECT_TYPES2.has(objectType)) {
+    await app.alert(`Invalid object type selected: ${objectType}`);
+    return;
+  }
   setPluginStatus(app, "Generating Media Manager list\u2026");
   try {
     const cachedNotes = groupCachedMediaByNote(tagNamesOr, tagNamesAnd);
@@ -1360,10 +1856,13 @@ async function runLists(app) {
     const reportParts = [
       buildListHeader(objectType, listFormat, tagNamesAnd, tagNamesOr)
     ];
+    if (cachedNotes) reportParts.push(formatCacheNote2());
     if (objectType === "all-attachments") {
       for (const note of notes) {
         try {
-          const attachmentsAPI = cachedNotes ? note.attachments : await getNoteAttachmentsByUUID(app, note.uuid);
+          const attachmentsAPI = dedupeAttachments2(
+            cachedNotes ? note.attachments : await getNoteAttachmentsByUUID(app, note.uuid)
+          );
           if (attachmentsAPI.length > 0) {
             reportParts.push(buildNoteSectionHeader(note));
             ATTACHMENT_FILE_TYPES.forEach(({ type, ext }) => {
@@ -1372,13 +1871,18 @@ async function runLists(app) {
               );
               if (filteredAttachments.length > 0) {
                 const clickableLinks = filteredAttachments.map((link) => {
-                  const label = cleanDisplayText(link.name, { decodeUrl: true, stripInlineMarkdown: false }) || link.name;
+                  const label = cleanDisplayText(link.name, {
+                    decodeUrl: true,
+                    stripInlineMarkdown: false
+                  }) || link.name;
                   return `[${label}](${link.uuid})`;
                 }).join("\n");
-                reportParts.push(`### File Type: ${type}
+                reportParts.push(
+                  `### File Type: ${type}
 
 ${clickableLinks}
-`);
+`
+                );
               }
             });
             reportParts.push(`
@@ -1393,7 +1897,9 @@ ${HORIZONTAL_LINE}
     if (objectType === "all-images") {
       for (const note of notes) {
         try {
-          const imagesAPI = cachedNotes ? note.images : await getNoteImagesByUUID(app, note.uuid);
+          const imagesAPI = dedupeImages2(
+            cachedNotes ? note.images : await getNoteImagesByUUID(app, note.uuid)
+          );
           if (imagesAPI.length > 0) {
             reportParts.push(buildNoteSectionHeader(note));
             IMAGE_FILE_TYPES.forEach(({ type, ext }) => {
@@ -1402,23 +1908,33 @@ ${HORIZONTAL_LINE}
               );
               if (filteredAttachments.length > 0) {
                 const clickableLinks = filteredAttachments.map((link) => {
-                  const rawName = link.src.split("?")[0].split("/").pop() || link.src;
-                  const label = cleanDisplayText(rawName, { decodeUrl: true, stripInlineMarkdown: false }) || rawName;
+                  const rawName = link.src.split(/[?#]/)[0].split("/").pop() || link.src;
+                  const label = cleanDisplayText(rawName, {
+                    decodeUrl: true,
+                    stripInlineMarkdown: false
+                  }) || rawName;
                   return `[${label}](${link.src})`;
                 }).join("\n");
-                reportParts.push(`### File Type: ${type}
+                reportParts.push(
+                  `### File Type: ${type}
 
 ${clickableLinks}
-`);
+`
+                );
               }
             });
             const otherAttachments = imagesAPI.filter(
-              (attachment) => !IMAGE_FILE_TYPES.some(({ ext }) => hasExt(attachment?.src, ext))
+              (attachment) => !IMAGE_FILE_TYPES.some(
+                ({ ext }) => hasExt(attachment?.src, ext)
+              )
             );
             if (otherAttachments.length > 0) {
               const clickableLinks = otherAttachments.map((link) => {
-                const rawName = link.src.split("?")[0].split("/").pop() || link.src;
-                const label = cleanDisplayText(rawName, { decodeUrl: true, stripInlineMarkdown: false }) || rawName;
+                const rawName = link.src.split(/[?#]/)[0].split("/").pop() || link.src;
+                const label = cleanDisplayText(rawName, {
+                  decodeUrl: true,
+                  stripInlineMarkdown: false
+                }) || rawName;
                 return `[${label}](${link.src})`;
               }).join("\n");
               reportParts.push(`### File Type: Other
@@ -1438,7 +1954,9 @@ ${HORIZONTAL_LINE}
     if (objectType === "all-videos") {
       for (const note of notes) {
         try {
-          const ampleNoteVideos = cachedNotes ? note.videos : extractVideos(await getNoteContentByUUID(app, note.uuid));
+          const ampleNoteVideos = dedupeByUrl(
+            cachedNotes ? note.videos : extractVideos(await getNoteContentByUUID(app, note.uuid))
+          );
           if (ampleNoteVideos.length > 0) {
             reportParts.push(buildNoteSectionHeader(note));
             VIDEO_FILE_TYPES.forEach(({ type, ext }) => {
@@ -1447,10 +1965,12 @@ ${HORIZONTAL_LINE}
               );
               if (filteredAttachments.length > 0) {
                 const clickableLinks = filteredAttachments.map((link) => `[${link.name}](${link.url})`).join("\n");
-                reportParts.push(`### File Type: ${type}
+                reportParts.push(
+                  `### File Type: ${type}
 
 ${clickableLinks}
-`);
+`
+                );
               }
             });
             reportParts.push(`
@@ -1462,10 +1982,57 @@ ${HORIZONTAL_LINE}
         }
       }
     }
+    if (objectType === "all-audio") {
+      for (const note of notes) {
+        try {
+          const attachmentsAPI = dedupeAttachments2(
+            cachedNotes ? note.attachments : await getNoteAttachmentsByUUID(app, note.uuid)
+          );
+          const matchesAudioEntry = (att, { ext, requiresAudioMime }) => {
+            if (!hasExt(att?.name, ext)) return false;
+            if (!requiresAudioMime) return true;
+            return String(att?.type || att?.mime || "").toLowerCase().startsWith("audio/");
+          };
+          const audioAttachments = attachmentsAPI.filter(
+            (att) => AUDIO_FILE_TYPES.some((entry) => matchesAudioEntry(att, entry))
+          );
+          if (audioAttachments.length > 0) {
+            reportParts.push(buildNoteSectionHeader(note));
+            AUDIO_FILE_TYPES.forEach((entry) => {
+              const filteredAttachments = audioAttachments.filter(
+                (att) => matchesAudioEntry(att, entry)
+              );
+              if (filteredAttachments.length > 0) {
+                const clickableLinks = filteredAttachments.map((link) => {
+                  const label = cleanDisplayText(link.name, {
+                    decodeUrl: true,
+                    stripInlineMarkdown: false
+                  }) || link.name;
+                  return `[${label}](${link.uuid})`;
+                }).join("\n");
+                reportParts.push(
+                  `### File Type: ${entry.type}
+
+${clickableLinks}
+`
+                );
+              }
+            });
+            reportParts.push(HORIZONTAL_LINE);
+          }
+        } catch (err) {
+          console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
+        }
+      }
+    }
     if (objectType === "all-links") {
       for (const note of notes) {
         try {
-          const links = cachedNotes ? note.links : extractExternalLinks(await getNoteContentByUUID(app, note.uuid));
+          const links = dedupeByUrl(
+            cachedNotes ? note.links : extractExternalLinks(
+              await getNoteContentByUUID(app, note.uuid)
+            )
+          );
           if (links.length > 0) {
             reportParts.push(buildNoteSectionHeader(note));
             const clickableLinks = links.map((link) => {
@@ -1495,8 +2062,9 @@ ${HORIZONTAL_LINE}
       REPORT_TAG,
       markdownReport
     );
+    const cacheSuffix = cachedNotes ? "; Data: Cached" : "; Data: Live scan";
     const auditReport = `
-- **Media Manager Option:** Lists!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}; **Note:** [${newNoteName}](https://www.amplenote.com/notes/${noteUUID}), **At:** ${YYMMDD}_${HHMMSS}.
+- **Media Manager Option:** Lists!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}${cacheSuffix}; **Note:** [${newNoteName}](https://www.amplenote.com/notes/${noteUUID}), **At:** ${YYMMDD}_${HHMMSS}.
 
 `;
     await logAuditEntry(app, auditReport);
@@ -1518,7 +2086,7 @@ function buildHtmlExport(finalResults) {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Note Links</title>
+  <title>Amplenote Media Manager</title>
 	<style>
 		:root {
 			--bg: #f4f6f8;
@@ -1628,7 +2196,7 @@ function buildHtmlExport(finalResults) {
 </head>
 <body>
 
-  <h1>Notes and Links</h1>
+  <h1>Amplenote Media Manager</h1>
   <button id="toggleDarkMode">Toggle Dark Mode</button>
 
   <!-- Filters -->
@@ -1704,13 +2272,13 @@ function buildHtmlExport(finalResults) {
 	  });
 
 	  // Group notes by noteUUID
-	  const notesMap = {};
-	  filteredData.forEach(item => {
+		const notesMap = {};
+		filteredData.forEach(item => {
 		if (!notesMap[item.noteUUID]) {
 		  notesMap[item.noteUUID] = {
 			noteName: item.noteName,
 			noteUUID: item.noteUUID,
-			noteTags: item.noteTags,
+			noteTags: Array.isArray(item.noteTags) ? item.noteTags : [],
 			links: []
 		  };
 		}
@@ -1739,7 +2307,8 @@ function buildHtmlExport(finalResults) {
 
 		const noteTags = document.createElement('span');
 		noteTags.className = 'note-tags';
-		noteTags.textContent = \`Tags: \${note.noteTags.join(', ')}\`;
+		const noteTagsList = Array.isArray(note.noteTags) ? note.noteTags : [];
+		noteTags.textContent = \`Tags: \${noteTagsList.join(', ')}\`;
 
 		noteHeader.appendChild(noteName);
 		noteHeader.appendChild(noteUUID);
@@ -1815,6 +2384,14 @@ var DOWNLOAD_FILENAME_MAP = {
   download_json: "Media_Manager_JSON.json",
   download_html: "Media_Manager_HTML.html"
 };
+var VALID_OBJECT_TYPES3 = /* @__PURE__ */ new Set([
+  "all-attachments",
+  "all-images",
+  "all-videos",
+  "all-audio",
+  "all-links",
+  "everything"
+]);
 async function runDownload(app) {
   let result;
   try {
@@ -1836,6 +2413,14 @@ async function runDownload(app) {
     app.alert(MISSING_SELECTION_MESSAGE);
     return;
   }
+  if (!VALID_OBJECT_TYPES3.has(objectType)) {
+    await app.alert(`Invalid object type selected: ${objectType}`);
+    return;
+  }
+  if (!Object.prototype.hasOwnProperty.call(DOWNLOAD_FILENAME_MAP, dwFormat)) {
+    await app.alert(`Invalid download format selected: ${dwFormat}`);
+    return;
+  }
   setPluginStatus(app, "Preparing Media Manager export\u2026");
   try {
     const cachedNotes = groupCachedMediaByNote(tagNamesOr, tagNamesAnd);
@@ -1843,41 +2428,78 @@ async function runDownload(app) {
     const header = getDownloadHeader(dwFormat);
     const outputParts = header ? [header] : [];
     const needsAttachments = objectType === "all-attachments" || objectType === "everything";
+    const needsAudio = objectType === "all-audio";
+    const needsAttachmentApi = needsAttachments || needsAudio;
     const needsImages = objectType === "all-images" || objectType === "everything";
     const needsVideos = objectType === "all-videos" || objectType === "everything";
     const needsLinks = objectType === "all-links" || objectType === "everything";
     const needsMarkdown = needsVideos || needsLinks;
+    let totalItems = 0;
     for (const note of notes) {
       try {
         const noteUUID = note.uuid;
-        const [markdown, attachmentsAPI, imagesAPI] = cachedNotes ? [
-          null,
-          needsAttachments ? note.attachments : null,
-          needsImages ? note.images : null
-        ] : await Promise.all([
-          needsMarkdown ? getNoteContentByUUID(app, noteUUID) : null,
-          needsAttachments ? getNoteAttachmentsByUUID(app, noteUUID) : null,
-          needsImages ? getNoteImagesByUUID(app, noteUUID) : null
-        ]);
+        let markdown = "";
+        let attachmentsAPI = [];
+        let imagesAPI = [];
+        if (cachedNotes) {
+          attachmentsAPI = needsAttachmentApi ? note.attachments || [] : [];
+          imagesAPI = needsImages ? note.images || [] : [];
+        } else {
+          const requestedMask = [
+            needsMarkdown,
+            needsAttachmentApi,
+            needsImages
+          ];
+          const results = await Promise.allSettled([
+            needsMarkdown ? getNoteContentByUUID(app, noteUUID) : null,
+            needsAttachmentApi ? getNoteAttachmentsByUUID(app, noteUUID) : null,
+            needsImages ? getNoteImagesByUUID(app, noteUUID) : null
+          ]);
+          const requestedResults = results.filter((_, idx) => requestedMask[idx]);
+          const allRejected = requestedResults.length > 0 && requestedResults.every((r) => r.status === "rejected");
+          if (allRejected) {
+            console.warn(
+              `Error processing note ${note.uuid}. Skipping.`,
+              requestedResults.map((r) => r.reason)
+            );
+            continue;
+          }
+          markdown = results[0].status === "fulfilled" && typeof results[0].value === "string" ? results[0].value : "";
+          attachmentsAPI = results[1].status === "fulfilled" && Array.isArray(results[1].value) ? results[1].value : [];
+          imagesAPI = results[2].status === "fulfilled" && Array.isArray(results[2].value) ? results[2].value : [];
+        }
         let items = [];
-        if (attachmentsAPI) {
+        if (needsAttachments) {
           items = items.concat(mapAttachmentItems(attachmentsAPI));
-        }
-        if (imagesAPI) {
-          items = items.concat(mapImageItems(imagesAPI));
-        }
-        if (needsVideos && (cachedNotes || markdown)) {
+        } else if (needsAudio) {
           items = items.concat(
-            cachedNotes ? note.videos.map((v) => ({ ...v, type: "Video" })) : mapVideoItems(markdown)
+            mapAttachmentItems(attachmentsAPI.filter(isAudioAttachment))
           );
         }
-        if (needsLinks && (cachedNotes || markdown)) {
+        if (needsImages) {
+          items = items.concat(mapImageItems(imagesAPI));
+        }
+        if (needsVideos) {
           items = items.concat(
-            cachedNotes ? note.links.map((l) => ({
-              ...l,
-              format: l.url.split("/").pop() || null,
-              type: "Link"
-            })) : extractDownloadLinks(markdown)
+            cachedNotes ? dedupeMediaItems(
+              (note.videos || []).map((v) => ({
+                ...v,
+                type: "Video"
+              })),
+              (item) => item.url || ""
+            ) : mapVideoItems(markdown)
+          );
+        }
+        if (needsLinks) {
+          items = items.concat(
+            cachedNotes ? dedupeMediaItems(
+              (note.links || []).map((l) => ({
+                ...l,
+                format: formatFromUrl(l.url),
+                type: "Link"
+              })),
+              (item) => item.url || ""
+            ) : extractDownloadLinks(markdown)
           );
         }
         const formatted = formatDownloadEntries(
@@ -1888,6 +2510,7 @@ async function runDownload(app) {
         );
         if (formatted) {
           outputParts.push(formatted);
+          totalItems += items.length;
         }
       } catch (err) {
         console.warn(`Error processing note ${note.uuid}. Skipping.`, err);
@@ -1897,14 +2520,16 @@ async function runDownload(app) {
     const timestamp = getCurrentDateTime();
     const { YYMMDD, HHMMSS } = timestamp;
     const filename = DOWNLOAD_FILENAME_MAP[dwFormat];
-    if (filename && outputContent.length > 0) {
+    if (totalItems === 0) {
+      await app.alert("No matching media items were found to export.");
+    } else if (filename && outputContent.length > 0) {
       const fileBody = dwFormat === "download_html" ? buildHtmlExport(outputContent) : outputContent;
       await downloadTextFile(fileBody, filename, timestamp, app);
-    } else if (outputContent.length === 0) {
-      await app.alert("No matching media items were found to export.");
     }
+    const cached = cachedNotes ? loadMediaCache() : null;
+    const cacheInfo = cachedNotes ? `; Data: Cached (refreshed ${formatDateTime(cached?.refreshedAt) || cached?.refreshedAt || "unknown"})` : "; Data: Live scan";
     const auditReport = `
-- **Media Manager Option:** Download!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}; Download Format: ${dwFormat}; **At:** ${YYMMDD}_${HHMMSS}.
+- **Media Manager Option:** Download!, **Inputs:** [Tags(OR): ${tagNamesOr}; Tags(AND): ${tagNamesAnd}; Object Type: ${objectType}; Download Format: ${dwFormat}; Items: ${totalItems}${cacheInfo}; **At:** ${YYMMDD}_${HHMMSS}.
 
 `;
     await logAuditEntry(app, auditReport);
@@ -1919,6 +2544,7 @@ async function runDownload(app) {
 // anp-14-media-manager/lib/features/linkDownload.js
 async function runLinkDownload(app, link) {
   const href = link?.href;
+  let outcome = "Invalid UUID";
   if (href && UUID_REGEX.test(href)) {
     try {
       const attachmentURL = await getAttachmentURLByUUID(app, href);
@@ -1935,14 +2561,18 @@ async function runLinkDownload(app, link) {
       }) || href;
       const saved = await saveRemoteUrlViaHost(app, attachmentURL, filename);
       if (saved.ok) {
+        outcome = "Downloaded";
         await app.alert(`Your file has been downloaded: ${saved.filename}`);
       } else if (typeof app?.saveFile !== "function") {
+        outcome = "Anchor fallback";
         triggerAttachmentDownload(attachmentURL);
         await app.alert("Your file has been downloaded.");
       } else {
+        outcome = `Failed: ${saved.reason}`;
         await app.alert(`Unable to download this attachment: ${saved.reason}`);
       }
     } catch (err) {
+      outcome = "Error";
       console.error(`Failed to download attachment ${href}:`, err);
       await app.alert("Unable to download this attachment.");
     }
@@ -1951,7 +2581,7 @@ async function runLinkDownload(app, link) {
   }
   const { YYMMDD, HHMMSS } = getCurrentDateTime();
   const auditReport = `
-- **Media Manager Option:** File Download!. Link Details: \`attachment://${href ?? ""}\`, **At:** ${YYMMDD}_${HHMMSS}.
+- **Media Manager Option:** File Download!. Link Details: \`attachment://${href ?? ""}\`, **Status:** ${outcome}, **At:** ${YYMMDD}_${HHMMSS}.
 
 `;
   await logAuditEntry(app, auditReport);
@@ -1966,7 +2596,6 @@ function escapeHtml(value) {
 }
 function buildMediaViewerHtml(jsonOrItems, options = {}) {
   const {
-    view = "standalone",
     refreshedAt = "",
     isEmbed = false,
     title = "Amplenote Media Manager",
@@ -1975,6 +2604,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
     failedCount = 0,
     scanError = "",
     scoped = false,
+    scope = {},
     cacheDegraded = false
   } = options;
   const rawJson = typeof jsonOrItems === "string" ? jsonOrItems : JSON.stringify(Array.isArray(jsonOrItems) ? jsonOrItems : []);
@@ -1982,7 +2612,6 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   const safeThemes = escapeJsonForScript(JSON.stringify(THEMES));
   const safeConfig = escapeJsonForScript(
     JSON.stringify({
-      view,
       refreshedAt,
       isEmbed,
       loadMode,
@@ -1990,9 +2619,16 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
       failedCount: Number.isFinite(failedCount) ? failedCount : 0,
       scanError: String(scanError || ""),
       scoped: Boolean(scoped),
+      scope: {
+        noteUuid: String(scope?.noteUuid || ""),
+        tagNamesOr: String(scope?.tagNamesOr || ""),
+        tagNamesAnd: String(scope?.tagNamesAnd || "")
+      },
       cacheDegraded: Boolean(cacheDegraded),
       themeKey: CACHE_KEYS.THEME,
-      prefsKey: CACHE_KEYS.PREFS
+      prefsKey: CACHE_KEYS.PREFS,
+      corsProxyUrl: CORS_PROXY_URL,
+      corsProxyHosts: [...CORS_PROXY_HOSTS]
     })
   );
   const safeTitle = escapeHtml(title);
@@ -2009,7 +2645,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   --bg-elevated: #1e2a45; --border: #26334f; --text-primary: #f1f5f9;
   --text-muted: #94a3b8; --accent: #38bdf8; --accent-contrast: #0b0f19;
   --danger: #f87171; --ok: #10b981;
-  --type-att: #a78bfa; --type-img: #38bdf8; --type-vid: #f472b6; --type-lnk: #fbbf24;
+  --type-att: #a78bfa; --type-img: #38bdf8; --type-vid: #f472b6; --type-aud: #34d399; --type-lnk: #fbbf24;
   --shadow: rgba(0, 0, 0, 0.45);
 }
 [data-theme="light"] {
@@ -2017,7 +2653,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   --bg-elevated: #f1f5f9; --border: #e2e8f0; --text-primary: #0f172a;
   --text-muted: #64748b; --accent: #2563eb; --accent-contrast: #ffffff;
   --danger: #dc2626; --ok: #059669;
-  --type-att: #7c3aed; --type-img: #0284c7; --type-vid: #db2777; --type-lnk: #d97706;
+  --type-att: #7c3aed; --type-img: #0284c7; --type-vid: #db2777; --type-aud: #059669; --type-lnk: #d97706;
   --shadow: rgba(15, 23, 42, 0.12);
 }
 [data-theme="sepia"] {
@@ -2025,7 +2661,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   --bg-elevated: #eae1d0; --border: #dfd3bd; --text-primary: #3b2f21;
   --text-muted: #78634c; --accent: #b45309; --accent-contrast: #ffffff;
   --danger: #b91c1c; --ok: #15803d;
-  --type-att: #6d28d9; --type-img: #0369a1; --type-vid: #be185d; --type-lnk: #b45309;
+  --type-att: #6d28d9; --type-img: #0369a1; --type-vid: #be185d; --type-aud: #047857; --type-lnk: #b45309;
   --shadow: rgba(59, 47, 33, 0.14);
 }
 [data-theme="matcha"] {
@@ -2033,7 +2669,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   --bg-elevated: #dce6d8; --border: #cdd9c8; --text-primary: #1f2e1d;
   --text-muted: #5a6d56; --accent: #15803d; --accent-contrast: #ffffff;
   --danger: #b91c1c; --ok: #15803d;
-  --type-att: #6d28d9; --type-img: #0284c7; --type-vid: #be185d; --type-lnk: #ca8a04;
+  --type-att: #6d28d9; --type-img: #0284c7; --type-vid: #be185d; --type-aud: #059669; --type-lnk: #ca8a04;
   --shadow: rgba(31, 46, 29, 0.12);
 }
 [data-theme="nord-light"] {
@@ -2041,7 +2677,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   --bg-elevated: #dce3eb; --border: #cfd8e3; --text-primary: #2e3440;
   --text-muted: #616e88; --accent: #0284c7; --accent-contrast: #ffffff;
   --danger: #bf616a; --ok: #2e7d32;
-  --type-att: #5e81ac; --type-img: #0284c7; --type-vid: #b48ead; --type-lnk: #d08770;
+  --type-att: #5e81ac; --type-img: #0284c7; --type-vid: #b48ead; --type-aud: #a3be8c; --type-lnk: #d08770;
   --shadow: rgba(46, 52, 64, 0.12);
 }
 [data-theme="nord"] {
@@ -2049,7 +2685,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   --bg-elevated: #434c5e; --border: #4c566a; --text-primary: #eceff4;
   --text-muted: #a8b4c9; --accent: #88c0d0; --accent-contrast: #242933;
   --danger: #bf616a; --ok: #a3be8c;
-  --type-att: #b48ead; --type-img: #88c0d0; --type-vid: #d08770; --type-lnk: #ebcb8b;
+  --type-att: #b48ead; --type-img: #88c0d0; --type-vid: #d08770; --type-aud: #a3be8c; --type-lnk: #ebcb8b;
   --shadow: rgba(0, 0, 0, 0.38);
 }
 [data-theme="dracula"] {
@@ -2057,7 +2693,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   --bg-elevated: #44475a; --border: #4d5168; --text-primary: #f8f8f2;
   --text-muted: #9aa2c4; --accent: #bd93f9; --accent-contrast: #1e1f29;
   --danger: #ff5555; --ok: #50fa7b;
-  --type-att: #bd93f9; --type-img: #8be9fd; --type-vid: #ff79c6; --type-lnk: #f1fa8c;
+  --type-att: #bd93f9; --type-img: #8be9fd; --type-vid: #ff79c6; --type-aud: #50fa7b; --type-lnk: #f1fa8c;
   --shadow: rgba(0, 0, 0, 0.45);
 }
 [data-theme="emerald"] {
@@ -2065,7 +2701,7 @@ function buildMediaViewerHtml(jsonOrItems, options = {}) {
   --bg-elevated: #185542; --border: #206953; --text-primary: #ecfdf5;
   --text-muted: #86efac; --accent: #34d399; --accent-contrast: #061e16;
   --danger: #f87171; --ok: #34d399;
-  --type-att: #a78bfa; --type-img: #38bdf8; --type-vid: #f472b6; --type-lnk: #fbbf24;
+  --type-att: #a78bfa; --type-img: #38bdf8; --type-vid: #f472b6; --type-aud: #34d399; --type-lnk: #fbbf24;
   --shadow: rgba(0, 0, 0, 0.45);
 }
 
@@ -2185,7 +2821,60 @@ html, body {
   border-radius: 8px; background: #ffffff;
 }
 .viewer-audio {
-  width: min(100%, 420px);
+  width: min(100%, 480px);
+}
+.viewer-audio-wrap {
+  width: 100%; max-width: 520px;
+}
+.audio-player {
+  width: 100%; display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px; border-radius: 999px;
+  background: var(--bg-elevated); border: 1px solid var(--border);
+  box-shadow: 0 6px 20px var(--shadow); color: var(--text-primary);
+}
+.audio-btn {
+  width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--border);
+  background: var(--bg-secondary); color: var(--text-primary);
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; flex-shrink: 0; padding: 0;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+}
+.audio-btn:hover { background: var(--bg-primary); border-color: var(--type-aud); color: var(--type-aud); }
+.audio-btn:active { transform: scale(0.95); }
+.audio-btn.is-primary {
+  background: var(--type-aud); border-color: var(--type-aud); color: #0b1020;
+}
+.audio-btn.is-primary:hover { filter: brightness(1.08); color: #0b1020; }
+.audio-btn svg { width: 14px; height: 14px; display: block; }
+.audio-time {
+  font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums;
+  white-space: nowrap; flex-shrink: 0; min-width: 72px; text-align: center;
+}
+.audio-seek {
+  flex: 1 1 auto; min-width: 80px; height: 6px; margin: 0;
+  appearance: none; -webkit-appearance: none; border-radius: 999px; cursor: pointer;
+  background: linear-gradient(
+    to right,
+    var(--type-aud) 0%,
+    var(--type-aud) var(--pct, 0%),
+    var(--border) var(--pct, 0%),
+    var(--border) 100%
+  );
+  outline: none;
+}
+.audio-seek::-webkit-slider-thumb {
+  appearance: none; -webkit-appearance: none;
+  width: 12px; height: 12px; border-radius: 50%;
+  background: var(--type-aud); border: 2px solid var(--bg-elevated);
+  box-shadow: 0 1px 4px var(--shadow); cursor: pointer;
+}
+.audio-seek::-moz-range-thumb {
+  width: 12px; height: 12px; border-radius: 50%;
+  background: var(--type-aud); border: 2px solid var(--bg-elevated);
+  box-shadow: 0 1px 4px var(--shadow); cursor: pointer;
+}
+.audio-seek:focus-visible, .audio-btn:focus-visible {
+  outline: 2px solid var(--type-aud); outline-offset: 2px;
 }
 .viewer-text-preview {
   width: 100%; height: 100%; overflow: auto; margin: 0; padding: 12px;
@@ -2234,6 +2923,7 @@ html, body {
 .type-badge.t-attachment { background: var(--type-att); }
 .type-badge.t-image { background: var(--type-img); }
 .type-badge.t-video { background: var(--type-vid); }
+.type-badge.t-audio { background: var(--type-aud); }
 .type-badge.t-link { background: var(--type-lnk); }
 
 .pills-section {
@@ -2242,6 +2932,32 @@ html, body {
 }
 .pills-header {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+}
+.pills-header-right {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+}
+.yt-filter-btn {
+  padding: 2px 8px; font-size: 11px; border-radius: 999px; gap: 5px;
+  min-height: 22px; line-height: 1.2;
+}
+.yt-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: #ff0033; flex-shrink: 0;
+}
+.yt-filter-btn.active {
+  border-color: #ff0033; background: rgba(255, 0, 51, 0.14); color: var(--text-primary);
+}
+.viewer-yt-wrap {
+  width: 100%; max-width: 680px; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 8px;
+}
+.viewer-yt-frame {
+  width: 100%; aspect-ratio: 16 / 9; max-height: 100%;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: #000000; box-shadow: 0 8px 28px var(--shadow);
+}
+.viewer-yt-sub {
+  font-size: 11px; color: var(--text-muted); max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .pills-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
 .pills-wrap {
@@ -2265,6 +2981,7 @@ html, body {
 .pill-dot.t-attachment { background: var(--type-att); }
 .pill-dot.t-image { background: var(--type-img); }
 .pill-dot.t-video { background: var(--type-vid); }
+.pill-dot.t-audio { background: var(--type-aud); }
 .pill-dot.t-link { background: var(--type-lnk); }
 .pill-name {
   font-size: 12px; font-weight: 500; max-width: 220px;
@@ -2403,6 +3120,7 @@ kbd {
       <button class="btn" data-type="Attachment"><span class="pill-dot t-attachment" aria-hidden="true"></span><span>Attachments</span></button>
       <button class="btn" data-type="Image"><span class="pill-dot t-image" aria-hidden="true"></span><span>Images</span></button>
       <button class="btn" data-type="Video"><span class="pill-dot t-video" aria-hidden="true"></span><span>Videos</span></button>
+      <button class="btn" data-type="Audio"><span class="pill-dot t-audio" aria-hidden="true"></span><span>Audio</span></button>
       <button class="btn" data-type="Link"><span class="pill-dot t-link" aria-hidden="true"></span><span>Links</span></button>
     </div>
     <span class="spacer"></span>
@@ -2484,7 +3202,13 @@ kbd {
       <section class="pills-section">
         <div class="pills-header">
           <span class="pills-title" id="pills-heading">Media Files</span>
-          <span class="meta-pill" id="pills-count">0 items</span>
+          <div class="pills-header-right">
+            <button class="btn yt-filter-btn" id="btn-yt-filter" type="button" aria-pressed="false" title="Show only YouTube links">
+              <span class="yt-dot" aria-hidden="true"></span>
+              <span>YouTube</span>
+            </button>
+            <span class="meta-pill" id="pills-count">0 items</span>
+          </div>
         </div>
         <div class="pills-wrap" id="pills-wrap"></div>
         <div class="empty-state" id="empty-state" style="display:none;">
@@ -2561,9 +3285,10 @@ kbd {
 const rawItems = ${safeJson};
 const THEMES = ${safeThemes};
 const CONFIG = ${safeConfig};
+let normalizeSeenKeys = new Map();
 
 const state = {
-  items: Array.isArray(rawItems) ? rawItems.map(normalizeItem) : [],
+  items: normalizeItems(rawItems),
   filtered: [],
   selectedKey: "",
   selectedTags: new Set(),
@@ -2571,6 +3296,7 @@ const state = {
   tagSearch: "",
   search: "",
   mediaType: "all",
+  onlyYouTube: false,
   sidebarOpen: window.innerWidth > 760,
   expandedNodes: new Set(),
   tagTreeRoot: null,
@@ -2646,7 +3372,19 @@ function cleanDisplayText(value, decodeUrl, stripInlineMarkdown) {
   return text;
 }
 
-function normalizeItem(raw, idx) {
+function formatTimestampValue(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString();
+}
+
+function normalizeItems(list) {
+  normalizeSeenKeys = new Map();
+  return Array.isArray(list) ? list.map(normalizeItem) : [];
+}
+
+function normalizeItem(raw) {
   const tagsList = Array.isArray(raw.tagsList)
     ? raw.tagsList.filter(Boolean).map((t) => cleanDisplayText(t, false, false))
     : String(raw.tags || "").split(",").map((t) => cleanDisplayText(t, false, false)).filter(Boolean);
@@ -2660,21 +3398,25 @@ function normalizeItem(raw, idx) {
   const noteName = cleanDisplayText(rawNoteName, false, true) || rawNoteName;
   const noteUuid = String(raw.noteUuid || raw.noteUUID || "");
   const host = String(raw.host || "");
+  const baseKey = noteUuid + "|" + type + "|" + url;
+  const seenCount = normalizeSeenKeys.get(baseKey) || 0;
+  normalizeSeenKeys.set(baseKey, seenCount + 1);
   const item = {
-    key: noteUuid + "|" + type + "|" + url + "|" + idx,
+    key: seenCount === 0 ? baseKey : baseKey + "#" + seenCount,
     name,
     url,
     uuid: String(raw.uuid || ""),
     type,
     format,
+    mime: String(raw.mime || ""),
     host,
     isAmplenote: Boolean(raw.isAmplenote),
     noteName,
     noteUuid,
     noteUrl: String(raw.noteUrl || (noteUuid ? "https://www.amplenote.com/notes/" + noteUuid : "")),
     tagsList,
-    created: String(raw.created || ""),
-    updated: String(raw.updated || ""),
+    created: formatTimestampValue(raw.created),
+    updated: formatTimestampValue(raw.updated),
   };
   Object.defineProperty(item, "_hay", {
     value: (name + " " + rawName + " " + noteName + " " + tagsList.join(" ") + " " + format + " " + type + " " + url + " " + host).toLowerCase(),
@@ -2698,6 +3440,13 @@ function safeStorageSet(key, val) {
     if (typeof localStorage !== "undefined") localStorage.setItem(key, val);
   } catch (err) {
     console.warn("[Media Viewer] Failed to persist preference:", key, err);
+  }
+}
+
+function syncSidebarBackdrop() {
+  const backdrop = document.getElementById("sidebar-backdrop");
+  if (backdrop) {
+    backdrop.classList.toggle("visible", state.sidebarOpen && window.innerWidth <= 760);
   }
 }
 
@@ -2801,6 +3550,7 @@ function showStatusModal(mode, title, message, metaText) {
     metaEl.textContent = metaText;
     metaEl.style.display = "block";
   } else {
+    metaEl.textContent = "";
     metaEl.style.display = "none";
   }
   modal.classList.add("open");
@@ -2835,19 +3585,95 @@ const OPEN_ICON_PATHS = ["M15 3h6v6", "M10 14 21 3", "M18 13v6a2 2 0 0 1-2 2H5a2
 const DL_ICON_PATHS = ["M12 3v12", "m7 10 5 5 5-5", "M5 21h14"];
 const COPY_ICON_PATHS = ["M9 9h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2z", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"];
 
-function typeClass(type) {
+const AUDIO_ITEM_EXTS = new Set(["aac", "mid", "m4a", "mp3", "mpeg", "ogg", "wav", "flac"]);
+
+function isAudioItem(item) {
+  if (!item || item.type !== "Attachment") return false;
+  const f = String(item.format || "").toLowerCase();
+  const m = String(item.mime || "").toLowerCase().trim();
+  if (AUDIO_ITEM_EXTS.has(f)) return true;
+  if (m.startsWith("audio/")) return true;
+  return false;
+}
+
+function parseYouTubeStartSeconds(raw) {
+  if (!raw) return 0;
+  const s = String(raw).trim().toLowerCase();
+  if (/^\\d+$/.test(s)) return Number(s);
+  const match = s.match(/^(?:(\\d+)h)?(?:(\\d+)m)?(?:(\\d+)s)?$/);
+  if (!match || (!match[1] && !match[2] && !match[3])) return 0;
+  return (Number(match[1] || 0) * 3600) + (Number(match[2] || 0) * 60) + Number(match[3] || 0);
+}
+
+function parseYouTubeEmbed(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  const host = parsed.hostname.toLowerCase().replace(/^www\\./, "");
+  let id = "";
+  if (host === "youtu.be") {
+    id = (parsed.pathname.split("/").filter(Boolean)[0] || "").trim();
+  } else if (
+    host === "youtube.com" ||
+    host === "m.youtube.com" ||
+    host === "music.youtube.com" ||
+    host === "youtube-nocookie.com"
+  ) {
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts[0] === "watch") {
+      id = (parsed.searchParams.get("v") || "").trim();
+    } else if (
+      (parts[0] === "embed" || parts[0] === "shorts" || parts[0] === "live") &&
+      parts[1]
+    ) {
+      id = parts[1].trim();
+    }
+  } else {
+    return null;
+  }
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+  const start = parseYouTubeStartSeconds(
+    parsed.searchParams.get("t") || parsed.searchParams.get("start")
+  );
+  const embedUrl =
+    "https://www.youtube-nocookie.com/embed/" +
+    id +
+    (start > 0 ? "?start=" + start : "");
+  return { id, embedUrl, start };
+}
+
+function itemMatchesMediaType(item, activeType) {
+  if (state.onlyYouTube && (!item || item.type !== "Link" || !parseYouTubeEmbed(item.url))) {
+    return false;
+  }
+  if (activeType === "all") return true;
+  if (activeType === "Audio") return isAudioItem(item);
+  if (activeType === "Attachment") return item.type === "Attachment" && !isAudioItem(item);
+  return item.type === activeType;
+}
+
+function typeClass(type, item) {
+  if (isAudioItem(item)) return "t-audio";
   const t = String(type || "").toLowerCase();
   if (t === "attachment") return "t-attachment";
   if (t === "image") return "t-image";
   if (t === "video") return "t-video";
+  if (t === "audio") return "t-audio";
   return "t-link";
 }
 
-function typeEmoji(type) {
+function typeEmoji(type, item) {
+  if (isAudioItem(item)) return "\u{1F3B5}";
   const t = String(type || "").toLowerCase();
   if (t === "attachment") return "\u{1F4CE}";
   if (t === "image") return "\u{1F5BC}\uFE0F";
   if (t === "video") return "\u{1F3AC}";
+  if (t === "audio") return "\u{1F3B5}";
   return "\u{1F517}";
 }
 
@@ -2862,20 +3688,6 @@ async function resolveItemUrl(item) {
     }
   }
   return sanitizeHref(item.url);
-}
-
-async function openMediaItem(item) {
-  if (!item) return;
-  if (item.type === "Link") {
-    copyText(item.url, "URL");
-    return;
-  }
-  const resolved = await resolveItemUrl(item);
-  if (!resolved) {
-    showToast(item.type === "Attachment" ? "Open attachments from inside Amplenote embed." : "Cannot open this URL.");
-    return;
-  }
-  window.open(resolved, "_blank", "noopener,noreferrer");
 }
 
 function formatBytes(bytes) {
@@ -2960,8 +3772,11 @@ async function openNote(item) {
       console.warn("[Media Viewer] openNote RPC failed; falling back to noteUrl:", err);
     }
   }
-  if (item.noteUrl) {
-    window.open(sanitizeHref(item.noteUrl), "_blank", "noopener,noreferrer");
+  const noteHref = sanitizeHref(item.noteUrl);
+  if (noteHref) {
+    window.open(noteHref, "_blank", "noopener,noreferrer");
+  } else {
+    showToast("Cannot open note URL.");
   }
 }
 
@@ -2976,7 +3791,7 @@ function copyText(text, label) {
 
 function buildTagTree(items) {
   const activeType = state.mediaType;
-  const matchesType = (item) => activeType === "all" || item.type === activeType;
+  const matchesType = (item) => itemMatchesMediaType(item, activeType);
   const root = { name: "", fullPath: "", count: 0, children: new Map() };
   let untagged = 0;
   for (const item of items) {
@@ -3112,7 +3927,7 @@ function applyFilters() {
   const selTags = [...state.selectedTags];
 
   state.filtered = state.items.filter((item) => {
-    if (state.mediaType !== "all" && item.type !== state.mediaType) return false;
+    if (!itemMatchesMediaType(item, state.mediaType)) return false;
     if (q && !item._hay.includes(q)) return false;
     if (selTags.length > 0) {
       if (state.tagMode === "AND") {
@@ -3130,8 +3945,10 @@ function applyFilters() {
 
   document.getElementById("count-pill").textContent = state.filtered.length + " / " + state.items.length + " items";
   document.getElementById("pills-count").textContent = state.filtered.length + " items";
-  document.getElementById("status-text").textContent =
-    state.mediaType === "all" ? "Showing all media types" : "Filter: " + state.mediaType;
+  const filterLabel = state.mediaType === "all" ? "Showing all media types" : "Filter: " + state.mediaType;
+  document.getElementById("status-text").textContent = state.onlyYouTube
+    ? (state.mediaType === "all" ? "Filter: YouTube" : filterLabel + " \u2022 YouTube")
+    : filterLabel;
 
   renderPills();
   renderViewerAndInfo();
@@ -3152,7 +3969,7 @@ function buildPillElement(item) {
   pill.title = item.name + " (" + item.type + " \u2014 " + item.noteName + ")";
 
   const dot = document.createElement("span");
-  dot.className = "pill-dot " + typeClass(item.type);
+  dot.className = "pill-dot " + typeClass(item.type, item);
 
   const name = document.createElement("span");
   name.className = "pill-name";
@@ -3266,24 +4083,30 @@ function addInfoField(grid, label, value, isUrl) {
 }
 
 const PREVIEW_IMG_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"]);
-const PREVIEW_VID_EXTS = new Set(["mp4", "webm", "mov", "ogv"]);
-const PREVIEW_AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "aac", "flac"]);
+const PREVIEW_VID_EXTS = new Set(["mp4", "webm", "mov", "mpg", "ogv"]);
+const PREVIEW_AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "aac", "flac", "mpeg"]);
 const PREVIEW_TEXT_EXTS = new Set(["txt", "md", "csv", "json", "log", "xml", "yaml", "yml"]);
-const CORS_PROXY_PREFIX = "https://plugins.amplenote.com/cors-proxy?apiurl=";
 const MAX_PREVIEW_BYTES = 15 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
 let activePreviewBlobUrl = "";
 let activePreviewToken = 0;
+let activePreviewAbort = null;
 
 function revokeActivePreview() {
+  if (activePreviewAbort) {
+    try { activePreviewAbort.abort(); } catch {}
+    activePreviewAbort = null;
+  }
   if (activePreviewBlobUrl) {
     try { URL.revokeObjectURL(activePreviewBlobUrl); } catch {}
     activePreviewBlobUrl = "";
   }
 }
 
-function getAttachmentPreviewKind(format) {
+function getAttachmentPreviewKind(format, mime) {
   const f = String(format || "").toLowerCase();
+  const m = String(mime || "").toLowerCase().trim();
+  if (m.startsWith("audio/")) return "audio";
   if (PREVIEW_IMG_EXTS.has(f)) return "image";
   if (PREVIEW_VID_EXTS.has(f)) return "video";
   if (PREVIEW_AUDIO_EXTS.has(f)) return "audio";
@@ -3291,23 +4114,82 @@ function getAttachmentPreviewKind(format) {
   return "";
 }
 
-function getMimeForPreview(kind, format) {
+function getMimeForPreview(kind, format, itemMime) {
   const f = String(format || "").toLowerCase();
+  const m = String(itemMime || "").toLowerCase().trim();
   if (kind === "text") return "text/plain;charset=utf-8";
   if (kind === "image") return f === "jpg" ? "image/jpeg" : "image/" + f;
-  if (kind === "video") return f === "mov" ? "video/quicktime" : "video/" + f;
+  if (kind === "video") {
+    if (f === "mov") return "video/quicktime";
+    if (f === "mpg") return "video/mpeg";
+    if (f === "ogv") return "video/ogg";
+    return "video/" + f;
+  }
   if (kind === "audio") {
-    if (f === "mp3") return "audio/mpeg";
-    if (f === "m4a") return "audio/mp4";
+    if (m.startsWith("audio/")) return m;
+    if (f === "mp3" || f === "mpeg") return "audio/mpeg";
+    if (f === "m4a" || f === "mp4") return "audio/mp4";
     return "audio/" + f;
   }
   return "";
+}
+
+function isTrustedProxyUrl(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port) {
+      return false;
+    }
+    return Array.isArray(CONFIG.corsProxyHosts) &&
+      CONFIG.corsProxyHosts.includes(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function buildProxyFetchUrl(url) {
+  try {
+    const proxy = new URL(CONFIG.corsProxyUrl);
+    proxy.searchParams.set("apiurl", url);
+    return proxy.toString();
+  } catch {
+    return "";
+  }
+}
+
+async function readResponseLimited(resp, maxBytes) {
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > maxBytes) return { tooLarge: true, bytes: buf.byteLength };
+    return { buffer: buf, bytes: buf.byteLength };
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return { tooLarge: true, bytes: total };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  return { blob: new Blob(chunks), bytes: total };
 }
 
 async function loadAttachmentPreview(item, stage, kind, dimsEl, token) {
   const label = item.name || "attachment";
   const loading = buildPlaceholderCard(item, "Loading " + kind.toUpperCase() + " preview\u2026");
   stage.replaceChildren(loading);
+
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  activePreviewAbort = controller;
 
   try {
     const signedUrl = await resolveItemUrl(item);
@@ -3316,16 +4198,25 @@ async function loadAttachmentPreview(item, stage, kind, dimsEl, token) {
       stage.replaceChildren(buildPlaceholderCard(item, "Preview unavailable outside Amplenote embed \u2014 click Download to save"));
       return;
     }
+    if (!isTrustedProxyUrl(signedUrl)) {
+      stage.replaceChildren(buildPlaceholderCard(item, "Preview unavailable for untrusted host \u2014 click Download to save"));
+      return;
+    }
 
-    const fetchUrl = CORS_PROXY_PREFIX + encodeURIComponent(signedUrl);
-    const resp = await fetch(fetchUrl);
+    const fetchUrl = buildProxyFetchUrl(signedUrl);
+    if (!fetchUrl) {
+      stage.replaceChildren(buildPlaceholderCard(item, "Preview unavailable \u2014 click Download to save"));
+      return;
+    }
+
+    const resp = await fetch(fetchUrl, controller ? { signal: controller.signal } : undefined);
     if (token !== activePreviewToken) return;
     if (!resp.ok) {
       stage.replaceChildren(buildPlaceholderCard(item, "Preview failed (HTTP " + resp.status + ") \u2014 click Download to save"));
       return;
     }
 
-    const lenHeader = Number(resp.headers.get("content-length") || 0);
+    const lenHeader = Number((resp.headers && typeof resp.headers.get === "function" && resp.headers.get("content-length")) || 0);
     const maxBytes = kind === "text" ? MAX_TEXT_PREVIEW_BYTES : MAX_PREVIEW_BYTES;
     if (lenHeader > maxBytes) {
       stage.replaceChildren(buildPlaceholderCard(item, "File too large for inline preview (" + formatBytes(lenHeader) + ") \u2014 click Download to save"));
@@ -3333,12 +4224,15 @@ async function loadAttachmentPreview(item, stage, kind, dimsEl, token) {
     }
 
     if (kind === "text") {
-      const text = await resp.text();
+      const read = await readResponseLimited(resp, MAX_TEXT_PREVIEW_BYTES);
       if (token !== activePreviewToken) return;
-      if (text.length > MAX_TEXT_PREVIEW_BYTES) {
+      if (read.tooLarge) {
         stage.replaceChildren(buildPlaceholderCard(item, "Text file too large for inline preview \u2014 click Download to save"));
         return;
       }
+      const text = read.buffer
+        ? new TextDecoder("utf-8").decode(read.buffer)
+        : (read.blob ? await read.blob.text() : "");
       const pre = document.createElement("pre");
       pre.className = "viewer-text-preview";
       pre.textContent = text;
@@ -3346,14 +4240,19 @@ async function loadAttachmentPreview(item, stage, kind, dimsEl, token) {
       return;
     }
 
-    const rawBlob = await resp.blob();
+    const read = await readResponseLimited(resp, maxBytes);
     if (token !== activePreviewToken) return;
+    if (read.tooLarge) {
+      stage.replaceChildren(buildPlaceholderCard(item, "File too large for inline preview (" + formatBytes(read.bytes) + ") \u2014 click Download to save"));
+      return;
+    }
+    const rawBlob = read.blob || new Blob([read.buffer]);
     if (rawBlob.size > maxBytes) {
       stage.replaceChildren(buildPlaceholderCard(item, "File too large for inline preview (" + formatBytes(rawBlob.size) + ") \u2014 click Download to save"));
       return;
     }
 
-    const mime = getMimeForPreview(kind, item.format) || rawBlob.type;
+    const mime = getMimeForPreview(kind, item.format, item.mime) || rawBlob.type;
     const blob = mime && rawBlob.type !== mime ? new Blob([rawBlob], { type: mime }) : rawBlob;
     const blobUrl = URL.createObjectURL(blob);
     activePreviewBlobUrl = blobUrl;
@@ -3382,26 +4281,144 @@ async function loadAttachmentPreview(item, stage, kind, dimsEl, token) {
       stage.replaceChildren(video);
     } else if (kind === "audio") {
       const wrap = document.createElement("div");
-      wrap.className = "viewer-placeholder";
+      wrap.className = "viewer-placeholder viewer-audio-wrap";
       const icon = document.createElement("div");
       icon.className = "viewer-placeholder-icon";
       icon.textContent = "\u{1F3B5}";
       const title = document.createElement("div");
       title.className = "viewer-placeholder-title";
       title.textContent = label;
+
       const audio = document.createElement("audio");
-      audio.className = "viewer-audio";
-      audio.controls = true;
+      audio.preload = "metadata";
       audio.src = blobUrl;
+
+      const formatTime = (sec) => {
+        if (!Number.isFinite(sec) || sec < 0) return "0:00";
+        const m = Math.floor(sec / 60);
+        const s = Math.floor(sec % 60);
+        return m + ":" + String(s).padStart(2, "0");
+      };
+
+      const makeIcon = (paths, filled) => {
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("fill", filled ? "currentColor" : "none");
+        if (!filled) {
+          svg.setAttribute("stroke", "currentColor");
+          svg.setAttribute("stroke-width", "2.1");
+          svg.setAttribute("stroke-linecap", "round");
+          svg.setAttribute("stroke-linejoin", "round");
+        }
+        for (const d of paths) {
+          const p = document.createElementNS(ns, "path");
+          p.setAttribute("d", d);
+          svg.appendChild(p);
+        }
+        return svg;
+      };
+
+      const PLAY_ICON = ["M6 4l14 8-14 8V4z"];
+      const PAUSE_ICON = ["M6 4h4v16H6z", "M14 4h4v16h-4z"];
+      const VOL_ON_ICON = ["M11 5L6 9H2v6h4l5 4V5z", "M15.5 8.5a5 5 0 0 1 0 7", "M19 5a9 9 0 0 1 0 14"];
+      const VOL_OFF_ICON = ["M11 5L6 9H2v6h4l5 4V5z", "M22 9l-6 6", "M16 9l6 6"];
+
+      const player = document.createElement("div");
+      player.className = "audio-player";
+
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "audio-btn is-primary";
+      playBtn.setAttribute("aria-label", "Play audio");
+      playBtn.appendChild(makeIcon(PLAY_ICON, true));
+
+      const timeEl = document.createElement("span");
+      timeEl.className = "audio-time";
+      timeEl.textContent = "0:00 / --:--";
+
+      const seek = document.createElement("input");
+      seek.type = "range";
+      seek.className = "audio-seek";
+      seek.min = "0";
+      seek.max = "100";
+      seek.step = "0.1";
+      seek.value = "0";
+      seek.setAttribute("aria-label", "Seek audio");
+
+      const muteBtn = document.createElement("button");
+      muteBtn.type = "button";
+      muteBtn.className = "audio-btn";
+      muteBtn.setAttribute("aria-label", "Mute audio");
+      muteBtn.appendChild(makeIcon(VOL_ON_ICON, false));
+
+      const syncUi = () => {
+        const dur = audio.duration;
+        const cur = audio.currentTime || 0;
+        const hasDur = Number.isFinite(dur) && dur > 0;
+        const pct = hasDur ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
+        seek.value = String(pct);
+        seek.style.setProperty("--pct", pct.toFixed(2) + "%");
+        timeEl.textContent = formatTime(cur) + " / " + (hasDur ? formatTime(dur) : "--:--");
+      };
+
+      const syncPlayIcon = () => {
+        const paused = audio.paused;
+        playBtn.setAttribute("aria-label", paused ? "Play audio" : "Pause audio");
+        playBtn.replaceChildren(makeIcon(paused ? PLAY_ICON : PAUSE_ICON, true));
+      };
+
+      const syncMuteIcon = () => {
+        const muted = audio.muted || audio.volume === 0;
+        muteBtn.setAttribute("aria-label", muted ? "Unmute audio" : "Mute audio");
+        muteBtn.replaceChildren(makeIcon(muted ? VOL_OFF_ICON : VOL_ON_ICON, false));
+      };
+
+      playBtn.addEventListener("click", () => {
+        if (audio.paused) {
+          audio.play().catch(() => {});
+        } else {
+          audio.pause();
+        }
+      });
+      muteBtn.addEventListener("click", () => {
+        audio.muted = !audio.muted;
+        syncMuteIcon();
+      });
+      seek.addEventListener("input", () => {
+        const dur = audio.duration;
+        if (Number.isFinite(dur) && dur > 0) {
+          audio.currentTime = (Number(seek.value) / 100) * dur;
+        }
+        seek.style.setProperty("--pct", Number(seek.value).toFixed(2) + "%");
+      });
+      audio.addEventListener("loadedmetadata", syncUi);
+      audio.addEventListener("timeupdate", syncUi);
+      audio.addEventListener("play", syncPlayIcon);
+      audio.addEventListener("pause", syncPlayIcon);
+      audio.addEventListener("ended", () => { syncPlayIcon(); syncUi(); });
+      audio.addEventListener("error", () => {
+        stage.replaceChildren(buildPlaceholderCard(item, "Audio preview unavailable \u2014 click Download to save"));
+      });
+
+      player.appendChild(playBtn);
+      player.appendChild(timeEl);
+      player.appendChild(seek);
+      player.appendChild(muteBtn);
+
       wrap.appendChild(icon);
       wrap.appendChild(title);
+      wrap.appendChild(player);
       wrap.appendChild(audio);
       stage.replaceChildren(wrap);
     }
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     if (token !== activePreviewToken) return;
     console.warn("[Media Viewer] Inline attachment preview failed:", err);
     stage.replaceChildren(buildPlaceholderCard(item, "Inline preview unavailable \u2014 click Download to save"));
+  } finally {
+    if (activePreviewAbort === controller) activePreviewAbort = null;
   }
 }
 
@@ -3440,51 +4457,16 @@ function renderViewerAndInfo() {
   }
 
   infoTitle.textContent = item.name;
-  infoBadge.textContent = item.type;
-  infoBadge.className = "type-badge " + typeClass(item.type);
+  infoBadge.textContent = isAudioItem(item) ? "Audio" : item.type;
+  infoBadge.className = "type-badge " + typeClass(item.type, item);
   infoBadge.style.display = "inline-flex";
   infoActions.style.display = "flex";
 
+  const previewKind =
+    item.type === "Attachment" && item.uuid
+      ? getAttachmentPreviewKind(item.format, item.mime)
+      : "";
   let dimsEl = null;
-
-  if (item.type === "Image" && sanitizeHref(item.url)) {
-    const img = document.createElement("img");
-    img.src = sanitizeHref(item.url);
-    img.alt = item.name;
-    img.addEventListener("load", () => {
-      if (dimsEl && img.naturalWidth && img.naturalHeight) {
-        dimsEl.textContent = img.naturalWidth + " \xD7 " + img.naturalHeight + " px";
-      }
-    });
-    img.addEventListener("error", () => {
-      stage.replaceChildren(buildPlaceholderCard(item, "Image preview unavailable (broken or blocked)"));
-    });
-    stage.appendChild(img);
-  } else if (item.type === "Video" && sanitizeHref(item.url)) {
-    const video = document.createElement("video");
-    video.src = sanitizeHref(item.url);
-    video.controls = true;
-    video.preload = "metadata";
-    video.addEventListener("error", () => {
-      stage.replaceChildren(buildPlaceholderCard(item, "Video preview unavailable \u2014 click Download to save"));
-    });
-    stage.appendChild(video);
-  } else if (item.type === "Attachment" && item.uuid && getAttachmentPreviewKind(item.format)) {
-    const previewKind = getAttachmentPreviewKind(item.format);
-    if (hasHostBridge()) {
-      loadAttachmentPreview(item, stage, previewKind, dimsEl, previewToken);
-    } else {
-      stage.appendChild(buildPlaceholderCard(item, "Format: " + (item.format || "unknown").toUpperCase() + " \u2022 Open inside Amplenote to preview"));
-    }
-  } else {
-    const isPdf = item.type === "Attachment" && String(item.format || "").toLowerCase() === "pdf";
-    const sub = item.type === "Attachment"
-      ? (isPdf
-          ? "Inline PDF preview is blocked by Chrome inside Amplenote's sandbox \u2014 click Download to save"
-          : "Format: " + (item.format || "unknown").toUpperCase() + " \u2022 Amplenote attachment")
-      : item.url;
-    stage.appendChild(buildPlaceholderCard(item, sub));
-  }
 
   addInfoField(infoGrid, "Note", item.noteName);
   if (item.tagsList.length) {
@@ -3508,11 +4490,70 @@ function renderViewerAndInfo() {
   addInfoField(infoGrid, "Format", (item.format || "\u2014").toUpperCase());
   addInfoField(infoGrid, "Source / Host", item.host || (item.isAmplenote ? "Amplenote" : "External"));
   addInfoField(infoGrid, "URL", item.url, true);
-  if (item.type === "Image") {
+  if (item.type === "Image" || (previewKind === "image" && hasHostBridge())) {
     dimsEl = addInfoField(infoGrid, "Dimensions", "Loading\u2026");
   }
   if (item.created) addInfoField(infoGrid, "Created", item.created);
   if (item.updated) addInfoField(infoGrid, "Updated", item.updated);
+
+  if (item.type === "Image" && sanitizeHref(item.url)) {
+    const img = document.createElement("img");
+    img.src = sanitizeHref(item.url);
+    img.alt = item.name;
+    img.addEventListener("load", () => {
+      if (dimsEl && img.naturalWidth && img.naturalHeight) {
+        dimsEl.textContent = img.naturalWidth + " \xD7 " + img.naturalHeight + " px";
+      }
+    });
+    img.addEventListener("error", () => {
+      stage.replaceChildren(buildPlaceholderCard(item, "Image preview unavailable (broken or blocked)"));
+    });
+    stage.appendChild(img);
+  } else if (item.type === "Video" && sanitizeHref(item.url)) {
+    const video = document.createElement("video");
+    video.src = sanitizeHref(item.url);
+    video.controls = true;
+    video.preload = "metadata";
+    video.addEventListener("error", () => {
+      stage.replaceChildren(buildPlaceholderCard(item, "Video preview unavailable \u2014 click Download to save"));
+    });
+    stage.appendChild(video);
+  } else if (item.type === "Attachment" && item.uuid && previewKind) {
+    if (hasHostBridge()) {
+      loadAttachmentPreview(item, stage, previewKind, dimsEl, previewToken);
+    } else {
+      stage.appendChild(buildPlaceholderCard(item, "Format: " + (item.format || "unknown").toUpperCase() + " \u2022 Open inside Amplenote to preview"));
+    }
+  } else if (item.type === "Link" && parseYouTubeEmbed(item.url)) {
+    const yt = parseYouTubeEmbed(item.url);
+    const wrap = document.createElement("div");
+    wrap.className = "viewer-yt-wrap";
+    const iframe = document.createElement("iframe");
+    iframe.className = "viewer-yt-frame";
+    iframe.src = yt.embedUrl;
+    iframe.title = item.name || "YouTube video";
+    iframe.loading = "lazy";
+    iframe.setAttribute("allowfullscreen", "");
+    iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+    iframe.setAttribute(
+      "allow",
+      "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+    );
+    const sub = document.createElement("div");
+    sub.className = "viewer-yt-sub";
+    sub.textContent = "YouTube embed \u2022 If playback is blocked, use Copy URL in the info card";
+    wrap.appendChild(iframe);
+    wrap.appendChild(sub);
+    stage.appendChild(wrap);
+  } else {
+    const isPdf = item.type === "Attachment" && String(item.format || "").toLowerCase() === "pdf";
+    const sub = item.type === "Attachment"
+      ? (isPdf
+          ? "Inline PDF preview is blocked by Chrome inside Amplenote's sandbox \u2014 click Download to save"
+          : "Format: " + (item.format || "unknown").toUpperCase() + " \u2022 Amplenote attachment")
+      : item.url;
+    stage.appendChild(buildPlaceholderCard(item, sub));
+  }
 
   const mkBtn = (label, iconPaths, onClick) => {
     const b = document.createElement("button");
@@ -3537,7 +4578,7 @@ function buildPlaceholderCard(item, subtitle) {
   ph.className = "viewer-placeholder";
   const icon = document.createElement("div");
   icon.className = "viewer-placeholder-icon";
-  icon.textContent = typeEmoji(item.type);
+  icon.textContent = typeEmoji(item.type, item);
   const title = document.createElement("div");
   title.className = "viewer-placeholder-title";
   title.textContent = item.name;
@@ -3715,7 +4756,7 @@ function wireEvents() {
   const toggleSidebar = () => {
     state.sidebarOpen = !state.sidebarOpen;
     document.getElementById("sidebar").classList.toggle("hidden", !state.sidebarOpen);
-    document.getElementById("sidebar-backdrop").classList.toggle("visible", state.sidebarOpen && window.innerWidth <= 760);
+    syncSidebarBackdrop();
     savePrefs();
   };
   document.getElementById("btn-sidebar").addEventListener("click", toggleSidebar);
@@ -3820,7 +4861,7 @@ function wireEvents() {
       for (const selected of [...state.selectedTags]) {
         if (selected === "__UNTAGGED__") {
           if (state.untaggedCount <= 0) state.selectedTags.delete(selected);
-        } else if (!state.items.some((it) => (state.mediaType === "all" || it.type === state.mediaType) && itemMatchesTag(it, selected))) {
+        } else if (!state.items.some((it) => itemMatchesMediaType(it, state.mediaType) && itemMatchesTag(it, selected))) {
           state.selectedTags.delete(selected);
         }
       }
@@ -3829,12 +4870,44 @@ function wireEvents() {
     });
   });
 
+  const ytFilterBtn = document.getElementById("btn-yt-filter");
+  if (ytFilterBtn) {
+    ytFilterBtn.addEventListener("click", () => {
+      state.onlyYouTube = !state.onlyYouTube;
+      ytFilterBtn.classList.toggle("active", state.onlyYouTube);
+      ytFilterBtn.setAttribute("aria-pressed", String(state.onlyYouTube));
+      buildTagTree(state.items);
+      for (const selected of [...state.selectedTags]) {
+        if (selected === "__UNTAGGED__") {
+          if (state.untaggedCount <= 0) state.selectedTags.delete(selected);
+        } else if (!state.items.some((it) => itemMatchesMediaType(it, state.mediaType) && itemMatchesTag(it, selected))) {
+          state.selectedTags.delete(selected);
+        }
+      }
+      renderTagTree();
+      applyFilters();
+    });
+  }
+
   document.getElementById("btn-reset-filters").addEventListener("click", () => {
     state.selectedTags.clear();
     state.search = "";
+    state.tagSearch = "";
     state.mediaType = "all";
+    state.onlyYouTube = false;
+    state.tagMode = "FREE";
+    if (ytFilterBtn) {
+      ytFilterBtn.classList.remove("active");
+      ytFilterBtn.setAttribute("aria-pressed", "false");
+    }
     searchInput.value = "";
+    tagSearchInput.value = "";
+    searchBar.classList.remove("open");
+    document.getElementById("btn-tag-free").classList.add("active");
+    document.getElementById("btn-tag-or").classList.remove("active");
+    document.getElementById("btn-tag-and").classList.remove("active");
     document.querySelectorAll("[data-type]").forEach((b) => b.classList.toggle("active", b.getAttribute("data-type") === "all"));
+    savePrefs();
     buildTagTree(state.items);
     renderTagTree();
     applyFilters();
@@ -3911,13 +4984,20 @@ function wireEvents() {
       hideStatusModal._timer = setInterval(updateBusyMeta, 1000);
 
       try {
-        const res = await callHost("refresh");
+        const scopePayload = CONFIG.scope && (CONFIG.scope.noteUuid || CONFIG.scope.tagNamesOr || CONFIG.scope.tagNamesAnd)
+          ? CONFIG.scope
+          : undefined;
+        const res = await callHost("refresh", scopePayload);
         if (hideStatusModal._timer) {
           clearInterval(hideStatusModal._timer);
           hideStatusModal._timer = null;
         }
+        if (res && res.ok === false) {
+          showStatusModal("error", "Refresh Failed", String(res.reason || "Refresh was rejected."));
+          return;
+        }
         if (res && Array.isArray(res.items)) {
-          const newItems = res.items.map(normalizeItem);
+          const newItems = normalizeItems(res.items);
           const newIds = new Set(newItems.map((it) => it.noteUuid + "|" + it.type + "|" + it.url));
           let added = 0;
           let removed = 0;
@@ -3931,6 +5011,7 @@ function wireEvents() {
 
           state.items = newItems;
           CONFIG.noteCount = res.noteCount || 0;
+          CONFIG.refreshedAt = res.refreshedAt || CONFIG.refreshedAt;
           buildTagTree(state.items);
           renderTagTree();
           applyFilters();
@@ -3941,7 +5022,10 @@ function wireEvents() {
           const deltaStr = added === 0 && removed === 0
             ? "No changes since last scan"
             : [added ? "+" + added + " added" : "", removed ? "-" + removed + " removed" : ""].filter(Boolean).join(", ");
-          const cacheStr = res.cacheDegraded ? "In-memory fallback (localStorage quota exceeded)" : "Saved to browser cache";
+          const isScopedResponse = Boolean(res.scoped || CONFIG.scoped);
+          const cacheStr = isScopedResponse
+            ? "Scoped view (not cached)"
+            : (res.cacheDegraded ? "In-memory fallback (localStorage quota exceeded)" : "Saved to browser cache");
           const metaLines = [
             "Total: " + state.items.length + " media items across " + (res.noteCount || 0) + " notes" +
               (res.failedCount ? " (" + res.failedCount + " failed)" : ""),
@@ -3976,11 +5060,23 @@ function wireEvents() {
   document.addEventListener("keydown", (e) => {
     const tag = (e.target && e.target.tagName || "").toLowerCase();
     const inInput = tag === "input" || tag === "textarea";
+    const helpModal = document.getElementById("help-modal");
+    const statusModal = document.getElementById("status-modal");
+    if (helpModal.classList.contains("open")) {
+      if (e.key === "Escape") helpModal.classList.remove("open");
+      return;
+    }
+    if (statusModal.classList.contains("open")) {
+      if (e.key === "Escape" && !document.getElementById("btn-status-close").disabled) hideStatusModal();
+      return;
+    }
     if (e.key === "Escape") {
-      document.getElementById("help-modal").classList.remove("open");
-      if (!document.getElementById("btn-status-close").disabled) hideStatusModal();
       expDrop.classList.remove("open");
-      if (inInput && searchInput.value) {
+      if (e.target === tagSearchInput && tagSearchInput.value) {
+        tagSearchInput.value = "";
+        state.tagSearch = "";
+        renderTagTree();
+      } else if (inInput && searchInput.value) {
         searchInput.value = "";
         state.search = "";
         applyFilters();
@@ -4003,8 +5099,9 @@ function wireEvents() {
     } else if (e.key.toLowerCase() === "t") {
       applyTheme(state.themeIdx + 1);
     } else if (e.key === "?" || e.key.toLowerCase() === "h") {
-      document.getElementById("help-modal").classList.add("open");
+      helpModal.classList.add("open");
     } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      if (tag === "button" || tag === "select" || tag === "a") return;
       if (!state.filtered.length) return;
       const idx = state.filtered.findIndex((it) => it.key === state.selectedKey);
       const next = e.key === "ArrowRight"
@@ -4038,6 +5135,7 @@ function wireEvents() {
   }
 
   document.getElementById("sidebar").classList.toggle("hidden", !state.sidebarOpen);
+  syncSidebarBackdrop();
   document.getElementById("btn-tag-free").classList.toggle("active", state.tagMode === "FREE");
   document.getElementById("btn-tag-or").classList.toggle("active", state.tagMode === "OR");
   document.getElementById("btn-tag-and").classList.toggle("active", state.tagMode === "AND");
@@ -4060,6 +5158,7 @@ ${scriptClose}
 }
 
 // anp-14-media-manager/lib/features/viewer.js
+var normalizeTagArg = (value) => Array.isArray(value) ? value.filter((item) => typeof item === "string").join(",") : typeof value === "string" ? value : "";
 async function openMediaViewerFullScreen(app, options = {}) {
   setPluginStatus(
     app,
@@ -4092,11 +5191,21 @@ async function openMediaViewerFullScreen(app, options = {}) {
   }
 }
 async function renderMediaEmbed(app, args = {}) {
-  const normalizeTagArg = (value) => Array.isArray(value) ? value.filter((item) => typeof item === "string").join(",") : typeof value === "string" ? value : "";
-  const noteUuid = typeof args?.noteUuid === "string" ? args.noteUuid : "";
+  const noteUuid = typeof args?.noteUuid === "string" ? args.noteUuid.trim() : "";
   const tagNamesOr = normalizeTagArg(args?.tagNamesOr);
   const tagNamesAnd = normalizeTagArg(args?.tagNamesAnd);
   const isScoped = Boolean(noteUuid || tagNamesOr || tagNamesAnd);
+  const scope = { noteUuid, tagNamesOr, tagNamesAnd };
+  if (noteUuid && !isValidUuid(noteUuid, { allowLocal: true })) {
+    return buildMediaViewerHtml([], {
+      isEmbed: true,
+      title: "Amplenote Media Manager",
+      loadMode: "error",
+      scanError: "Invalid note UUID.",
+      scoped: true,
+      scope
+    });
+  }
   let items = [];
   let refreshedAt = "";
   let noteCount = 0;
@@ -4109,14 +5218,14 @@ async function renderMediaEmbed(app, args = {}) {
     const cached = loadMediaCache();
     if (cached && Array.isArray(cached.items)) {
       return buildMediaViewerHtml(cached.items, {
-        view: "fullscreen",
         refreshedAt: cached.refreshedAt || "",
         isEmbed: true,
         title,
         loadMode: "cache",
         noteCount: cached.noteCount || 0,
         failedCount: cached.failedCount || 0,
-        cacheDegraded: Boolean(cached.degraded)
+        cacheDegraded: Boolean(cached.degraded),
+        scope
       });
     }
   }
@@ -4142,6 +5251,8 @@ async function renderMediaEmbed(app, args = {}) {
       cacheDegraded = Boolean(saved.degraded);
     } else if (noteUuid) {
       title = "Note Media Viewer";
+    } else {
+      title = "Tag Media Viewer";
     }
   } catch (err) {
     console.error("[Media Manager] renderEmbed scan failed:", err);
@@ -4162,7 +5273,6 @@ async function renderMediaEmbed(app, args = {}) {
     setPluginStatus(app, "");
   }
   return buildMediaViewerHtml(items, {
-    view: "fullscreen",
     refreshedAt,
     isEmbed: true,
     title,
@@ -4171,21 +5281,30 @@ async function renderMediaEmbed(app, args = {}) {
     failedCount,
     scanError,
     scoped: isScoped,
+    scope,
     cacheDegraded
   });
 }
 async function handleMediaEmbedCall(app, action, payload) {
   if (action === "refresh") {
+    const payloadObj = payload && typeof payload === "object" ? payload : {};
+    const noteUuid = typeof payloadObj.noteUuid === "string" ? payloadObj.noteUuid.trim() : "";
+    const tagNamesOr = normalizeTagArg(payloadObj.tagNamesOr);
+    const tagNamesAnd = normalizeTagArg(payloadObj.tagNamesAnd);
+    if (noteUuid && !isValidUuid(noteUuid, { allowLocal: true })) {
+      return { ok: false, reason: "Invalid note UUID." };
+    }
+    const scoped = Boolean(noteUuid || tagNamesOr || tagNamesAnd);
     const startMs = Date.now();
     setPluginStatus(
       app,
       "Refreshing media cache\u2026 This may take time based on your system speed and number of notes."
     );
     try {
-      const { items, noteCount, failedCount } = await scanNotesMedia(app);
+      const { items, noteCount, failedCount } = scoped ? await scanNotesMedia(app, { noteUuid, tagNamesOr, tagNamesAnd }) : await scanNotesMedia(app);
       const refreshedAt = (/* @__PURE__ */ new Date()).toISOString();
       const durationMs = Math.max(0, Date.now() - startMs);
-      const saved = saveMediaCache(items, refreshedAt, {
+      const saved = scoped ? null : saveMediaCache(items, refreshedAt, {
         noteCount,
         failedCount
       });
@@ -4195,7 +5314,8 @@ async function handleMediaEmbedCall(app, action, payload) {
         noteCount,
         failedCount: failedCount || 0,
         durationMs,
-        cacheDegraded: Boolean(saved.degraded)
+        scoped,
+        cacheDegraded: Boolean(saved?.degraded)
       };
     } finally {
       setPluginStatus(app, "");
@@ -4206,10 +5326,16 @@ async function handleMediaEmbedCall(app, action, payload) {
     return { ok: true };
   }
   if (action === "openNote" && typeof payload === "string" && payload) {
+    if (!isValidUuid(payload, { allowLocal: true })) {
+      return { ok: false, reason: "Invalid note UUID." };
+    }
     await navigateToNote(app, payload);
     return { ok: true };
   }
   if (action === "getAttachmentUrl" && typeof payload === "string" && payload) {
+    if (!isValidUuid(payload, { allowLocal: false })) {
+      throw new Error("Invalid attachment UUID.");
+    }
     const url = await getAttachmentURLByUUID(app, payload);
     return { url };
   }
@@ -4224,6 +5350,9 @@ async function handleMediaEmbedCall(app, action, payload) {
       if (type === "Attachment") {
         if (!uuid) {
           return { ok: false, reason: "Missing attachment UUID." };
+        }
+        if (!isValidUuid(uuid, { allowLocal: false })) {
+          return { ok: false, reason: "Invalid attachment UUID." };
         }
         targetUrl = await getAttachmentURLByUUID(app, uuid);
       }
@@ -4240,7 +5369,10 @@ async function handleMediaEmbedCall(app, action, payload) {
   }
   if (action === "saveExportFile" && payload && typeof payload === "object") {
     const content = typeof payload.content === "string" ? payload.content : "";
-    const filename = String(payload.filename || "media-manager-export.txt");
+    const filename = sanitizeDownloadFilename(
+      payload.filename,
+      "media-manager-export.txt"
+    );
     const mime = String(payload.mime || "text/plain;charset=utf-8");
     if (typeof app?.saveFile !== "function") {
       return { ok: false, reason: "app.saveFile unavailable" };
@@ -4271,13 +5403,13 @@ async function handleMediaEmbedCall(app, action, payload) {
         const name = cleanDisplayText(it.name || "Untitled", {
           decodeUrl: type !== "Link",
           stripInlineMarkdown: type === "Link" || type === "Video"
-        }).replace(/\|/g, "\\|");
+        }).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
         const noteNameClean = cleanDisplayText(it.noteName || "Untitled Note", {
           stripInlineMarkdown: true
-        }).replace(/\|/g, "\\|");
+        }).replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
         const fmt = String(it.format || "\u2014").toUpperCase();
-        const tags = Array.isArray(it.tagsList) ? it.tagsList.join(", ") : "";
-        const url = String(it.url || "");
+        const tags = (Array.isArray(it.tagsList) ? it.tagsList.join(", ") : "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+        const url = String(it.url || "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
         return `| ${name} | ${type} | ${fmt} | ${noteNameClean} | ${tags} | ${url} |`;
       });
       const content = [
