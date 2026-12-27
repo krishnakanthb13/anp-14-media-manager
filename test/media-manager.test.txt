@@ -1,31 +1,23 @@
-TEST REPORT — media-manager (anp-14-media-manager)
+Test Report — media-manager (anp-14-media-manager)
 Date: 2026-12-27
 
 Metric               | Result
 ---------------------|--------
-Total test suites    | 7 PASS
-Total tests          | 44
-Passed               | 44 PASS
+Total test suites    | 9 passed / 9 total
+Total tests          | 61
+Passed               | 61
 Failed               | 0
 Skipped              | 0
-Execution Time       | 11.54 s
 Confidence Score     | 9/10
 Regression Coverage  | Yes
 
-Suite Breakdown:
-- test/dateUtils.test.js          : PASS (4 tests)
-- test/mediaExtractors.test.js    : PASS (11 tests)
-- test/formatters.test.js         : PASS (11 tests)
-- test/htmlExportTemplate.test.js : PASS (5 tests)
-- test/notesApi.test.js           : PASS (4 tests)
-- test/auditApi.test.js           : PASS (3 tests)
-- test/features.test.js           : PASS (6 tests)
-
-Regression Checks Verified:
-- Prompt cancellation guard (null result in Report!, Lists!, Download!)
-- UUID Map deduplication in fetchFilteredNotes()
-- CSV formula injection neutralization & quote escaping in formatDownloadEntries()
-- HTML export empty data fallback ([]), </script> escaping, replaceChildren(), http/https window.open allowlist + noopener,noreferrer
-- Conditional markdown fetch in runDownload() + URL.revokeObjectURL() cleanup
-
-Raw Log: test/media-manager.test.log
+Test Suites:
+- test/auditApi.test.js         PASS (audit note reuse, creation, error handling)
+- test/cacheUtils.test.js       PASS (save/load, clear, QuotaExceededError trimmed fallback)
+- test/dateUtils.test.js        PASS (timestamp formatting, locale date formatting)
+- test/features.test.js         PASS (plugin entry, cancel/missing-selection, attachment perf, link download, empty-export alert, prompt error handling, case-insensitive/query-string image classification)
+- test/formatters.test.js       PASS (convertBrackets, headers, md/csv/txt/json/html formatting, CSV formula injection regression)
+- test/htmlExportTemplate.test.js PASS (XSS escaping, protocol validation, safe DOM clearing)
+- test/mediaExtractors.test.js  PASS (host split, videos, links, single-pass counters, mappers)
+- test/notesApi.test.js         PASS (^vault query, deduplication, UUID validation, error propagation)
+- test/viewer.test.js           PASS (exports, code-safe extraction, AND-tag intersection, scanNotesMedia, buildMediaViewerHtml escaping, full-screen open, cache-first render, error fallback, RPCs, no-outerHTML regression)
