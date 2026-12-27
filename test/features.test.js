@@ -120,3 +120,49 @@ describe("linkOption.Download — Happy Path & Error Handling", () => {
     }
   });
 });
+
+describe("legacy error handling & empty-export guards — Regression", () => {
+  it("alerts user when runDownload finds no matching media items", async () => {
+    const app = createMockApp({
+      prompt: jest
+        .fn()
+        .mockResolvedValue(["", "", "all-attachments", "download_json"]),
+      filterNotes: jest.fn().mockResolvedValue([]),
+    });
+
+    await plugin.appOption["Download!"](app);
+    expect(app.alert).toHaveBeenCalledWith(
+      "No matching media items were found to export."
+    );
+  });
+
+  it("alerts user without throwing when runReport prompt rejects", async () => {
+    const errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const app = createMockApp({
+      prompt: jest.fn().mockRejectedValue(new Error("prompt boom")),
+    });
+
+    await expect(plugin.appOption["Report!"](app)).resolves.toBeUndefined();
+    expect(app.alert).toHaveBeenCalledWith(
+      "Failed to open Report prompt: prompt boom"
+    );
+    errSpy.mockRestore();
+  });
+
+  it("classifies uppercase query-string images once and not under Other in runLists", async () => {
+    const app = createMockApp({
+      prompt: jest.fn().mockResolvedValue(["", "", "all-images"]),
+      filterNotes: jest
+        .fn()
+        .mockResolvedValue([{ uuid: "n1", name: "Pic Note", tags: ["art"] }]),
+      getNoteImages: jest
+        .fn()
+        .mockResolvedValue([{ src: "https://images.amplenote.com/HERO.JPG?w=400" }]),
+    });
+
+    await plugin.appOption["Lists!"](app);
+    const written = app.replaceNoteContent.mock.calls[0][1];
+    expect(written).toContain("### File Type: JPG");
+    expect(written).not.toContain("### File Type: Other");
+  });
+});
