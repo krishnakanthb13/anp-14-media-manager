@@ -1,4 +1,7 @@
 import {
+  handleMediaEmbedCall,
+  openMediaViewerFullScreen,
+  renderMediaEmbed,
   runDownload,
   runLinkDownload,
   runLists,
@@ -7,6 +10,7 @@ import {
 
 const plugin = {
   appOption: {
+    "Viewer! (Full Screen)": openMediaViewerFullScreen,
     "Report!": runReport,
     "Lists!": runLists,
     "Download!": runDownload,
@@ -14,6 +18,8 @@ const plugin = {
   linkOption: {
     Download: runLinkDownload,
   },
+  renderEmbed: renderMediaEmbed,
+  onEmbedCall: handleMediaEmbedCall,
 };
 
 export default plugin;
