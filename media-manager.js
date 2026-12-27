@@ -1,3 +1,15 @@
+/**
+ * Amplenote Media Manager (`anp-14-media-manager`)
+ *
+ * Interactively views, caches, audits, summarizes, lists, and exports
+ * attachments, images, videos, audio, and external links across Amplenote
+ * notes using tag-based filtering.
+ *
+ * Entry points:
+ * - `appOption`: Full-screen viewer, summary report, grouped lists, bulk export.
+ * - `linkOption`: Single-attachment download by UUID.
+ * - `renderEmbed` / `onEmbedCall`: Interactive viewer HTML and RPC bridge.
+ */
 import {
   handleMediaEmbedCall,
   openMediaViewerFullScreen,

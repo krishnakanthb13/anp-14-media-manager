@@ -2,14 +2,34 @@
 
 An Amplenote plugin that interactively views, caches, audits, summarizes, lists, and exports attachments, images, videos, and external links across your notes using tag-based filtering.
 
-## Quick Start
+- **Install Plugin:** https://www.amplenote.com/plugins/eE9LqMWqfQ4vhdSnQ2A5JLen
+- **Video Walkthrough:** https://youtu.be/3I0B9QDltJ0
 
-1. Bundle the plugin from the repository root:
+## Installation
+
+**Quick Install (Recommended):** Install directly from the [Amplenote Plugin Marketplace](https://www.amplenote.com/plugins/eE9LqMWqfQ4vhdSnQ2A5JLen).
+
+**Manual Installation:**
+
+1. **Bundle the Plugin** (from the repository root):
    ```powershell
    node esbuild.js 14
    ```
-2. Copy the compiled output from `build/media-manager.compiled.js` into a new Amplenote plugin note.
-3. Run any of the plugin actions from the Amplenote app menu or via a link context menu.
+2. **Create a Plugin Note**: Create a new note in Amplenote (e.g., named `Media Manager Plugin`).
+3. **Setup Metadata Table**: At the very top of the note, create a table with the rows shown in the **Plugin Note Metadata & Settings Table** below.
+4. **Add Settings**: Ensure the `setting` row is included below `icon` for the audit note UUID (`Media_Manager_Audit_UUID [Do not Edit!]`).
+5. **Insert Code Block**: Below the table, create a single JavaScript code block (`` ```javascript ``).
+6. **Paste Compiled Code**: Copy the contents of `build/media-manager.compiled.js` and paste them inside that code block.
+7. **Activate**: Go to **Account Settings** -> **Plugins**, and select the note you just created.
+
+### Plugin Note Metadata & Settings Table
+
+| Field | Value |
+| :--- | :--- |
+| `name` | Media Manager |
+| `description` | Interactively view, cache, audit, summarize, list, and export attachments, images, videos, audio, and external links across your notes. |
+| `icon` | perm_media |
+| `setting` | Media_Manager_Audit_UUID [Do not Edit!] |
 
 ## Features
 
@@ -84,6 +104,19 @@ npx eslint "anp-14-media-manager/"
 # Bundle
 node esbuild.js 14
 ```
+
+## Technical Details
+
+The plugin is modularized under `lib/` and bundled into a single Amplenote-compatible IIFE file at `build/media-manager.compiled.js` using `esbuild` (`node esbuild.js 14`):
+
+- **`media-manager.js`** — Plugin entry point exporting `appOption`, `linkOption`, `renderEmbed`, and `onEmbedCall`.
+- **`lib/constants.js`** — Shared configuration, MIME/extension tables, prompt definitions, cache keys, theme presets, and CORS proxy allowlist.
+- **`lib/api/`** — Amplenote API wrappers and I/O helpers (`notesApi.js`, `auditApi.js`, `downloadHelper.js`, `index.js`).
+- **`lib/features/`** — Action handlers (`viewer.js`, `report.js`, `lists.js`, `download.js`, `linkDownload.js`, `index.js`).
+- **`lib/ui/`** — Self-contained viewer and report/export templates (`mediaViewerBuilder.js`, `reportTemplates.js`, `htmlExportTemplate.js`).
+- **`lib/utils/`** — Extraction, display cleanup, formatting, date, and cache helpers (`mediaExtractors.js`, `formatters.js`, `dateUtils.js`, `cacheUtils.js`, `index.js`).
+
+> **Note:** `esbuild.js` wraps the bundled output in an IIFE (`(() => { ... return media_manager_default; })()`) with no `export default` or `module.exports` so Amplenote can evaluate it directly.
 
 ## Documentation
 
