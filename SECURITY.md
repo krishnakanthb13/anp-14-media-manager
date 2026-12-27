@@ -1,4 +1,32 @@
 # Security Audit — anp-14-media-manager
+
+## Audit Remediation & Hardening (2026-12-27 — Post Code Audit)
+
+**Summary**
+
+| Severity | Count |
+|---|---|
+| 🔴 Critical | 0 |
+| 🟡 Warning | 0 in plugin source (root devDependencies advisories remain out of scope) |
+| 🟢 Passed | 12 |
+
+**Hardening applied**
+
+- **Embed RPC validation (`lib/features/viewer.js`)**: `openNote` and `refresh` validate note UUIDs (allowing Amplenote's `local-` unsynced prefix); `getAttachmentUrl` and `downloadMedia` validate strict attachment UUIDs. Invalid payloads are rejected before calling host APIs.
+- **Navigation & identifiers (`lib/api/notesApi.js`)**: API wrappers reject identifiers containing path/query characters; `navigateToNote` `encodeURIComponent`s the note UUID; `getNoteAttachments`/`getNoteImages` normalize `null` results per Amplenote docs.
+- **Filename sanitization (`lib/api/downloadHelper.js`, `lib/features/viewer.js`)**: strips control/invalid characters, collapses/removes `..` traversal and leading/trailing dots, prefixes Windows reserved device names, and caps length while preserving extensions. Applied to `saveRemoteUrlViaHost` and the `saveExportFile` RPC.
+- **CORS proxy hardening (`lib/api/downloadHelper.js`, `lib/ui/mediaViewerBuilder.js`)**: only `https:` URLs without credentials or non-default ports are allowed; the viewer preview validates the resolved attachment URL against the same allowlist (`CORS_PROXY_HOSTS`) before building the proxy request.
+- **Preview resource limits (`lib/ui/mediaViewerBuilder.js`)**: streaming byte-cap reader aborts oversized responses instead of buffering, `AbortController` cancels stale preview fetches, and `.ogv` uses the correct `video/ogg` MIME.
+- **Markdown link extraction (`lib/utils/mediaExtractors.js`)**: balanced-paren parser ignores image syntax (`![alt](url)`), strips optional titles, supports `<url>`, accepts only `http:`/`https:`, and excludes Amplenote image/note hosts — preventing malformed/unsafe URLs from entering reports and exports.
+- **Export integrity**: Markdown table cells escape pipes/newlines; null formats no longer render as `"null"`; all download formats alert when no items match; CSV formula neutralization remains intact; `downloadTextFile` revokes object URLs after a delay.
+- **Audit append semantics (`lib/api/auditApi.js`)**: uses `insertNoteContent(..., { atEnd: true })` per Amplenote API docs (default is prepend); lookup failures no longer abort logging.
+- **Cache freshness & schema (`lib/utils/cacheUtils.js`)**: cache payloads include `schemaVersion: 1`; legacy commands reject stale caches older than 24h and label the cache timestamp in output.
+
+**Verification**: 11 Jest suites / 100 tests passing; `eslint` clean; `node esbuild.js 14` builds `build/media-manager.compiled.js`.
+
+---
+
+# Security Audit — anp-14-media-manager
 **Date**: 2026-12-27 (Warning Remediation — Post-Viewer)
 **Auditor**: Agent
 

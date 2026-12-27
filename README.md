@@ -15,20 +15,22 @@ An Amplenote plugin that interactively views, caches, audits, summarizes, lists,
 
 ### App Options
 - **`Viewer! (Full Screen)`** — Opens an interactive, cache-first dashboard inside Amplenote covering **Attachments**, **Images**, **Videos**, and external **Links**:
-  - **Type Filter Bar with Color Dots**: Top `All` / `Attachments` / `Images` / `Videos` / `Links` buttons share the same color-coded dots as media pills (with active contrast ring).
+  - **Type Filter Bar with Color Dots**: Top `All` / `Attachments` / `Images` / `Videos` / `Audio` / `Links` buttons share the same color-coded dots as media pills (with active contrast ring). Audio attachments (`.aac`, `.mid`, `.m4a`, `.mp3`, `.mpeg`, `.ogg`, `.wav`, `.flac`, or `audio/` MIME including `.mp4` audio) appear under **Audio** and are excluded from **Attachments** so categories don't overlap while staying `type: "Attachment"` in the cache and exports.
   - **Hierarchical Tag Tree Sidebar**: Collapsible `/` nested tags with `FREE` / `OR` / `AND` modes, dynamic counts scoped to the selected media type (zero-count tags and `(Untagged)` when empty are hidden; zero-count active selections auto-prune), and debounced tag search.
-  - **Selected-File Viewer & Info Card**: Inline preview for images (with dimensions), `<video controls>`, audio attachments (`<audio controls>`), and plain text/code attachments (`.txt`, `.md`, `.csv`, `.json`, `.log`, `.xml`, `.yaml`, `.yml` via `cors-proxy` + `blob:` URL). PDFs and Office files display a clean download card (Chrome blocks nested PDF `<iframe>` inside Amplenote's sandbox). Full metadata card shows note name, tags, format, source/host, copyable URL, timestamps, and **Open Note**.
+  - **Selected-File Viewer & Info Card**: Inline preview for images (with dimensions, including image attachments), `<video controls>`, a **full-width, theme-native custom audio player** (play/pause, seek bar, elapsed/duration, mute toggle styled with `--type-aud` across all 8 themes), **privacy-enhanced YouTube embeds** (`youtube-nocookie.com/embed/<id>` in a responsive `16:9` iframe with timestamp support and Copy URL fallback), and plain text/code attachments (`.txt`, `.md`, `.csv`, `.json`, `.log`, `.xml`, `.yaml`, `.yml` via `cors-proxy` + `blob:` URL). Previews abort previous requests, stream-guard the byte cap (`15 MB` / `512 KB`), and only proxy allowlisted Amplenote hosts. PDFs and Office files display a clean download card (Chrome blocks nested PDF `<iframe>` inside Amplenote's sandbox). Full metadata card shows note name, tags, format, source/host, copyable URL, timestamps, and **Open Note**.
+  - **YouTube Filter Button**: Compact **`YouTube`** toggle beside the `xx items` pill counter filters any current view down to YouTube links (keeping `type: "Link"` in the cache and exports) and updates tag counts dynamically.
   - **Sandbox-Safe Media Pills**: Compact pills showing each file's type dot, cleaned display name, **Download** button for `Attachment` / `Image` / `Video` (via Amplenote's CORS proxy + `app.saveFile`), and **Copy** button for external `Link` items. **Open** buttons are intentionally omitted because Amplenote's sandboxed iframe blocks `allow-popups`.
-  - **Rich Refresh & Caching**: Stores metadata and links only in browser `localStorage` (`ANP_MediaManager_Cache_v1`) with last-refreshed timestamp, **Refresh** (live elapsed timer + summary showing totals, type breakdown, `+added / -removed` delta, duration, and cache status), and **Clear Cache**.
+  - **Rich Refresh & Caching**: Stores metadata and links only in browser `localStorage` (`ANP_MediaManager_Cache_v1`, `schemaVersion: 1`) with last-refreshed timestamp, **Refresh** (live elapsed timer + summary showing totals, type breakdown, `+added / -removed` delta, duration, and cache status), and **Clear Cache**. Scoped embeds (`noteUuid`/tags) preserve their scope on Refresh and never overwrite the global cache. Legacy commands reuse a warm cache only while fresh (`24h`), label the cache timestamp in their output, and fall back to a live scan when stale or degraded.
   - **Export & Save as Note**: Export filtered views as **HTML**, **JSON**, **CSV**, **Markdown**, or **Plain Text (`.txt`)** via `app.saveFile` (with anchor fallback), or click **Save as Note** to create a Markdown snapshot note inside Amplenote.
   - **Performance, Guide & Themes**: Instant one-frame theme cycling across 8 themes (`T`), batched pill rendering (`240` per batch with auto-scroll loading), O(1) pill selection (`←` / `→`), debounced search (`/` or `Ctrl+F`), and Help/shortcuts modal (`?` / `h`).
-- **`Report!`** — Generates a summary count table note (`MD Media Manager: Report <YYMMDD>_<HHMMSS>`) outputting numeric `0` (not `-`) for empty cells so Amplenote `=sum(below)` / `=sum(above)` formulas evaluate cleanly on every column. Reuses the warm viewer cache when available.
+- **`Report!`** — Generates a summary count table note (`MD Media Manager: Report <YYYYMMDD>_<HHMMSS>`) outputting numeric `0` (not `-`) for empty cells so Amplenote `=sum(below)` / `=sum(above)` formulas evaluate cleanly on every column. Reuses a fresh viewer cache when available and notes the cache timestamp; table titles/tags are cleaned and pipe/newline escaped.
   - **Basic**: Attachments, All Images, Amplenote-hosted Images, Non-Amplenote Images, Amplenote Videos, and External Links.
-  - **Advanced - Attachments**: `.xlsx`, `.xls`, `.docx`, `.doc`, `.pptx`, `.ppt`, `.pdf`.
-  - **Advanced - Images**: `.jpg/.jpeg`, `.png`, `.gif`, `.bmp`, and `Others`.
+  - **Advanced - Attachments**: `.xlsx`, `.xls`, `.docx`, `.doc`, `.pptx`, `.ppt`, `.pdf`, `.json`.
+  - **Advanced - Images**: `.jpg/.jpeg`, `.png`, `.gif`, `.bmp`, `.webp`, and `Others`.
   - **Advanced - Videos**: `.mp4`, `.mov`, `.mpg`, `.webm`.
-- **`Lists!`** — Generates a collapsible document-style listing note (`MD Media Manager: List <YYMMDD>_<HHMMSS>`) grouped by note and file type, with cleaned labels and clickable links (case-insensitive & query-string safe). Reuses the warm viewer cache when available.
-- **`Download!`** — Exports filtered media metadata via `app.saveFile` (with anchor fallback) in **Markdown Table**, **CSV**, **TXT**, **JSON**, or an interactive dark-mode-capable **HTML** viewer. Reuses the warm viewer cache when available and alerts when no matching media items are found.
+  - **Advanced - Audio**: `.aac`, `.mid`, `.m4a`, `.mp3`, `.mpeg`, `.mp4` (audio MIME), `.ogg`, `.wav`, `.flac`.
+- **`Lists!`** — Generates a collapsible document-style listing note (`MD Media Manager: List <YYYYMMDD>_<HHMMSS>`) grouped by note and file type (including **Audio** attachments), with cleaned labels, deduplicated links, and clickable links (case-insensitive & query-string/hash safe). Reuses a fresh viewer cache when available and notes the cache timestamp.
+- **`Download!`** — Exports deduplicated, filtered media metadata (including **Audio** attachments via `all-audio`) via `app.saveFile` (with anchor fallback) in **Markdown Table**, **CSV**, **TXT**, **JSON**, or an interactive dark-mode-capable **HTML** viewer. Alerts when no matching media items are found (for every format, including MD/CSV), normalizes empty formats instead of emitting `null`, and escapes Markdown table cells.
 
 ### Link Option
 - **`Download`** — Validates an attachment UUID link and downloads it using Amplenote's CORS proxy + `app.saveFile` (with anchor fallback on older clients).
@@ -38,12 +40,12 @@ An Amplenote plugin that interactively views, caches, audits, summarizes, lists,
 | Media / Attachment Type | Extensions | Displayed Automatically? | How / Limit |
 |---|---|---|---|
 | **Images** | `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.avif` | Yes | `<img>` (attachments fetched via `cors-proxy` + `blob:`, max `15 MB`) |
-| **Videos** | `.mp4`, `.webm`, `.mov`, `.ogv` | Yes | `<video controls>` (attachments via `cors-proxy` + `blob:`, max `15 MB`) |
-| **Audio** | `.mp3`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.flac` | Yes | `<audio controls>` via `cors-proxy` + `blob:` (max `15 MB`) |
+| **Videos** | `.mp4`, `.webm`, `.mov`, `.mpg`, `.ogv` | Yes | `<video controls>` (attachments via `cors-proxy` + `blob:`, max `15 MB`) |
+| **Audio** | `.mp3`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.flac`, `.mpeg` (plus `.mp4` with `audio/` MIME) | Yes | `<audio controls>` via `cors-proxy` + `blob:` (max `15 MB`) |
 | **Plain Text / Code** | `.txt`, `.md`, `.csv`, `.json`, `.log`, `.xml`, `.yaml`, `.yml` | Yes | `<pre>` via safe `textContent` (max `512 KB`) |
 | **PDFs** | `.pdf` | No (sandbox limit) | Chrome blocks nested PDF `<iframe>` inside Amplenote's sandbox — shows Download & Copy URL card |
 | **Office / Archives / Other** | `.xlsx`, `.xls`, `.docx`, `.doc`, `.pptx`, `.ppt`, `.zip`, etc. | No | Requires external software — shows Download & Copy URL card |
-| **External Links** | `http://`, `https://`, etc. | No | Shows **Copy** icon and metadata card (`Open Note` supported) |
+| **External Links** | `http://`, `https://`, etc. | YouTube only | YouTube links (`watch`, `youtu.be`, `shorts`, `embed`, `live`) render a `16:9` `youtube-nocookie.com` embed; other links show **Copy** icon and metadata card (`Open Note` supported) |
 
 ### Upgraded Legacy Modes vs. Full Screen Viewer
 
@@ -57,10 +59,11 @@ An Amplenote plugin that interactively views, caches, audits, summarizes, lists,
 
 ### Tag Filtering, Formatting Cleanup & Audit Logging
 - Filter using **OR tags** (comma-separated, up to 10), **AND tags** (properly intersected, up to 10), or leave blank to scan the `^vault` group.
-- Results are automatically deduplicated by note UUID and sorted alphabetically.
-- Code-safe extraction skips video and link patterns inside fenced code blocks (`` ``` `` / `~~~`) and inline backtick code spans, ignores empty Rich Footnote links (`[desc]()`), and captures empty-alt videos (`![](...mp4)`).
+- Results are automatically deduplicated by note UUID and sorted alphabetically; media items are deduplicated consistently across Viewer, Report, Lists, and Download.
+- Code-safe extraction skips video and link patterns inside fenced code blocks (`` ``` `` / `~~~`) and inline backtick code spans. The Markdown link parser ignores image syntax (`![alt](url)`), supports balanced parentheses in URLs and optional titles/`<url>` destinations, accepts only `http:`/`https:` links (excluding Amplenote image/note URLs), and captures empty-alt and query-string videos. Attachment/image API failures use `Promise.allSettled` so partial note media is retained; UUID-less attachments are skipped.
 - Shared display cleanup strips Amplenote HTML-comment annotations (`<!-- {"cycleColor": ...} -->`), inline HTML tags (`<mark>`, `<span>`, `<b>`, etc.), highlights (`==...==`, `^...^`), inline markdown styles, escaped punctuation, HTML entities, and URL-encoded filenames.
-- Every run appends an entry to a persistent `MD Media Manager: Audit` note tagged `-reports/-media-manager` (auto-recreated if deleted).
+- Every run appends an entry (using `insertNoteContent` with `{ atEnd: true }`) to a persistent `MD Media Manager: Audit` note tagged `-reports/-media-manager` (auto-recreated if deleted; lookup errors don't abort logging).
+- Embed RPCs and navigation validate note/attachment identifiers (supporting `local-` note UUIDs), download/export filenames are sanitized against traversal, reserved Windows names, and length limits, and CORS-proxy URLs reject credentials, non-https, and non-default ports.
 
 ## Configuration
 
@@ -87,7 +90,7 @@ node esbuild.js 14
 - [CODE_DOCUMENTATION.md](CODE_DOCUMENTATION.md) — Module layout, API contracts, and data flow.
 - [DESIGN_PHILOSOPHY.md](DESIGN_PHILOSOPHY.md) — Architectural rationale and security/reliability principles.
 - [SECURITY.md](SECURITY.md) — Security audit history and remediations.
-- Latest Jest test run: **62/62 passing across 9 suites**.
+- Latest Jest test run: **106/106 passing across 11 suites** (`eslint` clean, `node esbuild.js 14` built).
 
 ## Contributing & License
 
