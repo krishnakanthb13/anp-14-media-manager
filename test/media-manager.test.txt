@@ -1,0 +1,31 @@
+TEST REPORT — media-manager (anp-14-media-manager)
+Date: 2026-12-27
+
+Metric               | Result
+---------------------|--------
+Total test suites    | 7 PASS
+Total tests          | 44
+Passed               | 44 PASS
+Failed               | 0
+Skipped              | 0
+Execution Time       | 11.54 s
+Confidence Score     | 9/10
+Regression Coverage  | Yes
+
+Suite Breakdown:
+- test/dateUtils.test.js          : PASS (4 tests)
+- test/mediaExtractors.test.js    : PASS (11 tests)
+- test/formatters.test.js         : PASS (11 tests)
+- test/htmlExportTemplate.test.js : PASS (5 tests)
+- test/notesApi.test.js           : PASS (4 tests)
+- test/auditApi.test.js           : PASS (3 tests)
+- test/features.test.js           : PASS (6 tests)
+
+Regression Checks Verified:
+- Prompt cancellation guard (null result in Report!, Lists!, Download!)
+- UUID Map deduplication in fetchFilteredNotes()
+- CSV formula injection neutralization & quote escaping in formatDownloadEntries()
+- HTML export empty data fallback ([]), </script> escaping, replaceChildren(), http/https window.open allowlist + noopener,noreferrer
+- Conditional markdown fetch in runDownload() + URL.revokeObjectURL() cleanup
+
+Raw Log: test/media-manager.test.log
