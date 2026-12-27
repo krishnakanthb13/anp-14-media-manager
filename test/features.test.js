@@ -1,6 +1,7 @@
 import { jest } from "@jest/globals";
 import plugin from "../media-manager.js";
 import { CANCEL_MESSAGE, MISSING_SELECTION_MESSAGE } from "../lib/constants.js";
+import { clearMediaCache, saveMediaCache } from "../lib/utils/index.js";
 
 const createMockApp = (overrides = {}) => ({
   prompt: jest.fn().mockResolvedValue(null),
@@ -63,6 +64,7 @@ describe("runDownload — Performance Regression", () => {
       revokeObjectURL: jest.fn(),
     };
 
+    jest.useFakeTimers();
     try {
       const app = createMockApp({
         prompt: jest
@@ -79,11 +81,73 @@ describe("runDownload — Performance Regression", () => {
       await plugin.appOption["Download!"](app);
       expect(app.getNoteContent).not.toHaveBeenCalled();
       expect(anchor.click).toHaveBeenCalled();
+      jest.advanceTimersByTime(1600);
       expect(global.URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock");
     } finally {
+      jest.useRealTimers();
       global.document = originalDocument;
       global.URL = originalURL;
     }
+  });
+
+  it("alerts user when runDownload finds no matching media items in markdown export", async () => {
+    const originalDocument = global.document;
+    const createElement = jest.fn();
+    global.document = {
+      createElement,
+      body: { appendChild: jest.fn(), removeChild: jest.fn() },
+    };
+    try {
+      const app = createMockApp({
+        prompt: jest
+          .fn()
+          .mockResolvedValue(["", "", "all-attachments", "download_md"]),
+        filterNotes: jest.fn().mockResolvedValue([]),
+      });
+      await plugin.appOption["Download!"](app);
+      expect(app.alert).toHaveBeenCalledWith(
+        "No matching media items were found to export."
+      );
+      expect(createElement).not.toHaveBeenCalled();
+    } finally {
+      global.document = originalDocument;
+    }
+  });
+});
+
+describe("legacy cache reuse — timestamp formatting & metadata", () => {
+  afterEach(() => {
+    clearMediaCache();
+  });
+
+  it("reuses a fresh cache without Invalid Date and labels the data source", async () => {
+    saveMediaCache(
+      [
+        {
+          noteUuid: "11111111-1111-1111-1111-111111111111",
+          noteName: "Cached Note",
+          noteUrl: "https://www.amplenote.com/notes/11111111-1111-1111-1111-111111111111",
+          type: "Link",
+          name: "Site",
+          url: "https://example.com/a",
+          format: "url",
+          tagsList: ["work"],
+          created: "2026-01-15T10:30:00Z",
+          updated: "2026-01-16T10:30:00Z",
+        },
+      ],
+      new Date().toISOString(),
+      { noteCount: 1 }
+    );
+    const app = createMockApp({
+      prompt: jest.fn().mockResolvedValue(["", "", "all-links"]),
+    });
+    await plugin.appOption["Lists!"](app);
+    expect(app.filterNotes).not.toHaveBeenCalled();
+    const written = app.replaceNoteContent.mock.calls[0][1];
+    expect(written).toContain("Data source:** Cached media index refreshed at");
+    expect(written).toContain("Cached Note");
+    expect(written).not.toContain("Invalid Date");
   });
 });
 
@@ -164,5 +228,93 @@ describe("legacy error handling & empty-export guards — Regression", () => {
     const written = app.replaceNoteContent.mock.calls[0][1];
     expect(written).toContain("### File Type: JPG");
     expect(written).not.toContain("### File Type: Other");
+  });
+
+  it("logs skip warning in runDownload when all requested sources reject for a single-type export", async () => {
+    const errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const app = createMockApp({
+      prompt: jest
+        .fn()
+        .mockResolvedValue(["", "", "all-attachments", "download_md"]),
+      filterNotes: jest
+        .fn()
+        .mockResolvedValue([{ uuid: "n1", name: "Fail Note", tags: ["work"] }]),
+      getNoteAttachments: jest.fn().mockRejectedValue(new Error("boom")),
+    });
+
+    await plugin.appOption["Download!"](app);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "Error processing note n1. Skipping.",
+      expect.any(Array)
+    );
+    expect(app.alert).toHaveBeenCalledWith(
+      "No matching media items were found to export."
+    );
+    errSpy.mockRestore();
+    warnSpy.mockRestore();
+  });
+
+  it("omits stray closing paren in Report! and Lists! audit entries", async () => {
+    const app = createMockApp({
+      prompt: jest.fn().mockResolvedValueOnce(["", "", "basic"]).mockResolvedValueOnce(["", "", "all-links"]),
+      filterNotes: jest
+        .fn()
+        .mockResolvedValue([{ uuid: "n1", name: "Note", tags: ["work"] }]),
+      getNoteContent: jest.fn().mockResolvedValue("[Ext](https://example.com)"),
+    });
+
+    await plugin.appOption["Report!"](app);
+    await plugin.appOption["Lists!"](app);
+
+    const auditEntries = app.insertNoteContent.mock.calls.map((c) => c[1]);
+    expect(auditEntries).toHaveLength(2);
+    for (const entry of auditEntries) {
+      expect(entry).not.toContain("Data: Live scan);");
+      expect(entry).toContain("Data: Live scan;");
+    }
+  });
+
+  it("supports Audio in Report!, Lists!, and Download!", async () => {
+    const app = createMockApp({
+      saveFile: jest.fn().mockResolvedValue(undefined),
+      prompt: jest
+        .fn()
+        .mockResolvedValueOnce(["", "", "audio"])
+        .mockResolvedValueOnce(["", "", "all-audio"])
+        .mockResolvedValueOnce(["", "", "all-audio", "download_json"]),
+      filterNotes: jest
+        .fn()
+        .mockResolvedValue([{ uuid: "n1", name: "Audio Note", tags: ["music"] }]),
+      getNoteAttachments: jest.fn().mockResolvedValue([
+        { name: "track.mp3", uuid: "a-mp3", type: "audio/mpeg" },
+        { name: "voice.mp4", uuid: "a-mp4-aud", type: "audio/mp4" },
+        { name: "video.mp4", uuid: "a-mp4-vid", type: "video/mp4" },
+        { name: "notes.pdf", uuid: "a-pdf", type: "application/pdf" },
+      ]),
+    });
+
+    await plugin.appOption["Report!"](app);
+    const reportBody = app.replaceNoteContent.mock.calls[0][1];
+    expect(reportBody).toContain("Report (Advanced - Audio)");
+    expect(reportBody).toContain("| `.mp3` 🎵 |");
+    expect(reportBody).toContain("| 1 | 0 | 1 |");
+
+    await plugin.appOption["Lists!"](app);
+    const listBody = app.replaceNoteContent.mock.calls[1][1];
+    expect(listBody).toContain("### File Type: MP3");
+    expect(listBody).toContain("[track.mp3](a-mp3)");
+    expect(listBody).toContain("[voice.mp4](a-mp4-aud)");
+    expect(listBody).not.toContain("video.mp4");
+    expect(listBody).not.toContain("notes.pdf");
+
+    await plugin.appOption["Download!"](app);
+    expect(app.saveFile).toHaveBeenCalledTimes(1);
+    const exportedBlob = app.saveFile.mock.calls[0][0];
+    const exportedJson = JSON.parse(await exportedBlob.text());
+    expect(exportedJson.map((item) => item.linkName)).toEqual([
+      "track.mp3",
+      "voice.mp4",
+    ]);
   });
 });

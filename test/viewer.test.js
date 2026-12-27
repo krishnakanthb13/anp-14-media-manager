@@ -2,6 +2,7 @@ import { jest } from "@jest/globals";
 import plugin from "../media-manager.js";
 import {
   clearMediaCache,
+  loadMediaCache,
   stripCodeContent,
   extractVideos,
   extractExternalLinks,
@@ -19,6 +20,9 @@ import {
 } from "../lib/features/viewer.js";
 import { buildMediaViewerHtml } from "../lib/ui/mediaViewerBuilder.js";
 
+const NOTE_UUID = "11111111-1111-1111-1111-111111111111";
+const ATT_UUID = "22222222-2222-2222-2222-222222222222";
+
 function createMockApp(overrides = {}) {
   return {
     settings: {},
@@ -30,7 +34,7 @@ function createMockApp(overrides = {}) {
     setSetting: jest.fn().mockResolvedValue(undefined),
     insertNoteContent: jest.fn().mockResolvedValue(undefined),
     findNote: jest.fn().mockResolvedValue({
-      uuid: "note-1",
+      uuid: NOTE_UUID,
       name: "Demo Note",
       tags: ["work/media"],
       created: 1700000000000,
@@ -38,7 +42,7 @@ function createMockApp(overrides = {}) {
     }),
     filterNotes: jest.fn().mockResolvedValue([
       {
-        uuid: "note-1",
+        uuid: NOTE_UUID,
         name: "Demo Note",
         tags: ["work/media"],
         created: 1700000000000,
@@ -52,7 +56,7 @@ function createMockApp(overrides = {}) {
       ),
     getNoteAttachments: jest
       .fn()
-      .mockResolvedValue([{ name: "Report.PDF", uuid: "att-123" }]),
+      .mockResolvedValue([{ name: "Report.PDF", uuid: ATT_UUID }]),
     getNoteImages: jest
       .fn()
       .mockResolvedValue([{ src: "https://images.amplenote.com/pic.PNG" }]),
@@ -133,7 +137,7 @@ describe("scanNotesMedia", () => {
       "Video",
     ]);
     const att = items.find((i) => i.type === "Attachment");
-    expect(att.uuid).toBe("att-123");
+    expect(att.uuid).toBe(ATT_UUID);
     expect(att.format).toBe("pdf");
     expect(att.tagsList).toEqual(["work/media"]);
   });
@@ -169,6 +173,13 @@ describe("buildMediaViewerHtml", () => {
     expect(scriptMatch[1]).not.toContain("window.callEmbed");
     expect(scriptMatch[1]).toContain("COPY_ICON_PATHS");
     expect(scriptMatch[1]).toContain("&#(\\d+);");
+    expect(html).toContain('data-type="Audio"');
+    expect(html).toContain("pill-dot t-audio");
+    expect(scriptMatch[1]).toContain("function isAudioItem(");
+    expect(scriptMatch[1]).toContain("function itemMatchesMediaType(");
+    expect(html).toContain('id="btn-yt-filter"');
+    expect(scriptMatch[1]).toContain("function parseYouTubeEmbed(");
+    expect(scriptMatch[1]).toContain("https://www.youtube-nocookie.com/embed/");
   });
 });
 
@@ -225,11 +236,13 @@ describe("viewer feature & embed RPCs", () => {
     expect(refreshed.items).toHaveLength(4);
     expect(refreshed.noteCount).toBe(1);
 
-    const att = await handleMediaEmbedCall(app, "getAttachmentUrl", "att-123");
+    const att = await handleMediaEmbedCall(app, "getAttachmentUrl", ATT_UUID);
     expect(att).toEqual({ url: "https://signed.example/Report.PDF" });
 
-    await handleMediaEmbedCall(app, "openNote", "note-1");
-    expect(app.navigate).toHaveBeenCalledWith("https://www.amplenote.com/notes/note-1");
+    await handleMediaEmbedCall(app, "openNote", NOTE_UUID);
+    expect(app.navigate).toHaveBeenCalledWith(
+      `https://www.amplenote.com/notes/${NOTE_UUID}`
+    );
 
     const cleared = await handleMediaEmbedCall(app, "clearCache");
     expect(cleared).toEqual({ ok: true });
@@ -282,10 +295,10 @@ describe("viewer feature & embed RPCs", () => {
 
       const attRes = await handleMediaEmbedCall(app, "downloadMedia", {
         type: "Attachment",
-        uuid: "att-123",
+        uuid: ATT_UUID,
         name: "Report:Q1.pdf",
       });
-      expect(app.getAttachmentURL).toHaveBeenCalledWith("att-123");
+      expect(app.getAttachmentURL).toHaveBeenCalledWith(ATT_UUID);
       expect(fetchMock).toHaveBeenCalledWith(
         "https://plugins.amplenote.com/cors-proxy?apiurl=" +
           encodeURIComponent(
@@ -313,5 +326,55 @@ describe("viewer feature & embed RPCs", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("preserves scope on refresh and does not overwrite the global cache", async () => {
+    const app = createMockApp();
+    const res = await handleMediaEmbedCall(app, "refresh", {
+      noteUuid: NOTE_UUID,
+      tagNamesOr: "",
+      tagNamesAnd: "",
+    });
+    expect(res.scoped).toBe(true);
+    expect(res.items).toHaveLength(4);
+    expect(app.findNote).toHaveBeenCalledWith({ uuid: NOTE_UUID });
+    expect(app.filterNotes).not.toHaveBeenCalled();
+    expect(loadMediaCache()).toBeNull();
+  });
+
+  it("rejects invalid UUID payloads in embed RPCs", async () => {
+    const app = createMockApp();
+    expect(
+      await handleMediaEmbedCall(app, "refresh", { noteUuid: "../evil" })
+    ).toEqual({ ok: false, reason: "Invalid note UUID." });
+    expect(await handleMediaEmbedCall(app, "openNote", "not-a-uuid")).toEqual({
+      ok: false,
+      reason: "Invalid note UUID.",
+    });
+    await expect(
+      handleMediaEmbedCall(app, "getAttachmentUrl", "att-123")
+    ).rejects.toThrow("Invalid attachment UUID.");
+    const badDownload = await handleMediaEmbedCall(app, "downloadMedia", {
+      type: "Attachment",
+      uuid: "att-123",
+      name: "x.pdf",
+    });
+    expect(badDownload.ok).toBe(false);
+    expect(app.getAttachmentURL).not.toHaveBeenCalled();
+  });
+
+  it("sanitizes export filenames before calling app.saveFile", async () => {
+    const app = createMockApp({
+      saveFile: jest.fn().mockResolvedValue(undefined),
+    });
+    const res = await handleMediaEmbedCall(app, "saveExportFile", {
+      content: "hello",
+      filename: "../../CON.txt",
+      mime: "text/plain",
+    });
+    expect(res.ok).toBe(true);
+    expect(app.saveFile.mock.calls[0][1]).not.toContain("..");
+    expect(app.saveFile.mock.calls[0][1]).not.toContain("/");
+    expect(app.saveFile.mock.calls[0][1]).not.toBe("CON.txt");
   });
 });
